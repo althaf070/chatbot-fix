@@ -15,15 +15,22 @@ import { WebhookUtility } from './utility.webhook';
 import { AiService } from '../ai/ai.service';
 import { MessageService } from '../messaging/messaging.service';
 import { ConfigService } from '@nestjs/config';
-import { WebhookValue,WhatsAppContact,WhatsAppInteractive,WhatsAppMessage,WhatsAppStatus } from './types';
+import {
+  WebhookValue,
+  WhatsAppContact,
+  WhatsAppInteractive,
+  WhatsAppMessage,
+  WhatsAppStatus
+} from './types';
 import { SettingsService } from '../settings/settings.service';
-
-
 
 @Injectable()
 export class WebhookService {
   private readonly logger = new Logger(WebhookService.name);
-  private readonly rateLimitMap = new Map<string, { count: number; resetTime: number }>();
+  private readonly rateLimitMap = new Map<
+    string,
+    { count: number; resetTime: number }
+  >();
   private readonly rateLimitWindow = 60000; // 1 minute
   private readonly rateLimitMax = 5; // Max 5 AI replies per conversation per minute
 
@@ -32,7 +39,7 @@ export class WebhookService {
     private readonly webhookGateway: WebhookGateway,
     private readonly eventEmitter: EventEmitter2,
     private readonly webhookUtility: WebhookUtility,
-    private readonly bookingService:BookingService,
+    private readonly bookingService: BookingService,
     private readonly aiService: AiService,
     private readonly settingService: SettingsService,
     @Inject(forwardRef(() => MessageService))
@@ -703,7 +710,9 @@ export class WebhookService {
     }
   }
 
-  private mapRecipientStatus(messageStatus: MessageStatus): CampaignRecipientStatus {
+  private mapRecipientStatus(
+    messageStatus: MessageStatus
+  ): CampaignRecipientStatus {
     switch (messageStatus) {
       case MessageStatus.SENT:
         return CampaignRecipientStatus.DELIVERED; // Map SENT to DELIVERED for campaigns
@@ -858,374 +867,415 @@ export class WebhookService {
     }
   }
 
-async handleAIAutoReply(
-  conversationId: string,
-  contactId: string,
-  messageContent: string,
-  messageType: string
-) {
-  const canAiReply = await this.settingService.canBotReply();
-  if (!canAiReply) {
-    this.logger.debug(`AI auto-reply is disabled`);
-    return;
-  }
-
-  try {
-    // Check if AI auto-reply is enabled
-    const aiConfig = this.configService.get('app.aiAutoReply');
-    this.logger.debug(`AI auto-reply config: ${JSON.stringify(aiConfig)}`);
-
-    // Support text and interactive message types (including button replies)
-    if (!['text', 'interactive', 'button_reply'].includes(messageType)) {
-      this.logger.debug(`Unsupported message type: ${messageType}`);
+  async handleAIAutoReply(
+    conversationId: string,
+    contactId: string,
+    messageContent: string,
+    messageType: string
+  ) {
+    const canAiReply = await this.settingService.canBotReply();
+    if (!canAiReply) {
+      this.logger.debug(`AI auto-reply is disabled`);
       return;
     }
 
-    if (messageContent.length < 2) {
-      this.logger.debug('Message content too short, skipping');
-      return;
-    }
+    try {
+      // Check if AI auto-reply is enabled
+      const aiConfig = this.configService.get('app.aiAutoReply');
+      this.logger.debug(`AI auto-reply config: ${JSON.stringify(aiConfig)}`);
 
-    // Check for existing active booking session FIRST
-    const existingSession = await this.prisma.bookingSession.findFirst({
-      where: {
-        contactId,
-        conversationId,
-        bookingComplete: false,
-        expiresAt: { gt: new Date() }
-      },
-      orderBy: { updatedAt: 'desc' }
-    });
-
-    const currentBookingStep = existingSession?.step || null;
-
-    // Fetch recent messages for conversation context
-    const recentMessages = await this.prisma.message.findMany({
-      where: {
-        conversationId,
-        messageType: { in: ['TEXT', 'INTERACTIVE'] }
-      },
-      orderBy: { sentAt: 'desc' },
-      take: aiConfig.maxContextMessages || 20,
-      select: {
-        content: true,
-        direction: true,
-        messageType: true,
-        sentAt: true
-      }
-    });
-
-    // Build conversation context (limit to 4000 characters)
-    const conversationContext = recentMessages
-      .reverse()
-      .map(
-        (msg) =>
-          `${msg.direction === 'INBOUND' ? 'User' : 'Assistant'}: ${msg.content}`
-      )
-      .join('\n')
-      .slice(0, 4000);
-
-    // Get contact information
-    const contact = await this.prisma.contact.findUnique({
-      where: { id: contactId },
-      select: {
-        name: true,
-        phoneNumber: true,
-        lastBookingDetailsJson: true,
-        lastBookingSummary: true
-      }
-    });
-
-    // Build enhanced context
-    let enhancedContext = contact
-      ? `Contact: ${contact.name || 'Unknown'} (${contact.phoneNumber})\n`
-      : `Contact: Unknown\n`;
-
-    // Validate and parse lastBookingDetailsJson
-    let lastBookingDetails = {};
-    if (contact?.lastBookingDetailsJson) {
-      try {
-        lastBookingDetails =
-          typeof contact.lastBookingDetailsJson === 'string'
-            ? JSON.parse(contact.lastBookingDetailsJson)
-            : contact.lastBookingDetailsJson;
-        if (Object.keys(lastBookingDetails).length === 0) {
-          this.logger.debug('Empty lastBookingDetailsJson, treating as new user');
-        }
-      } catch (error) {
-        this.logger.warn('Invalid lastBookingDetailsJson, initializing empty', {
-          error,
-          lastBookingDetailsJson: contact.lastBookingDetailsJson
-        });
-        lastBookingDetails = {};
-      }
-    }
-
-    if (contact?.lastBookingDetailsJson || contact?.lastBookingSummary) {
-      enhancedContext += `\nLast Booking:\n`;
-      if (contact.lastBookingSummary) {
-        enhancedContext += `Summary: ${contact.lastBookingSummary}\n`;
-      }
-      enhancedContext += `Details: ${JSON.stringify(lastBookingDetails)}\n`;
-    }
-    enhancedContext += `\nConversation History:\n${conversationContext}`;
-    this.logger.debug('Built AI context', { enhancedContext });
-
-    let aiResponse;
-    let shouldHandleBooking = false;
-
-    // FIRST: Detect intent with current booking step context
-    const intentResult = await this.aiService.detectIntent(messageContent, currentBookingStep);
-    this.logger.debug(`Detected intent: ${intentResult.intent} with confidence: ${intentResult.confidence}`, {
-      currentBookingStep,
-      confidence: intentResult.confidence
-    });
-
-    // If user is already in booking flow OR intent is booking-related with sufficient confidence
-    if (currentBookingStep || (intentResult.intent === 'start_booking' && intentResult.confidence >= 0.6)) {
-      this.logger.debug('Handling as booking request', {
-        currentBookingStep,
-        intent: intentResult.intent,
-        confidence: intentResult.confidence
-      });
-      
-      // Use booking service for booking-related messages
-      const bookingResult = await this.bookingService.handleBooking(
-        contactId,
-        conversationId,
-        messageContent,
-        existingSession?.id
-      );
-
-      aiResponse = bookingResult;
-      shouldHandleBooking = true;
-      
-      this.logger.debug('Booking service response', {
-        action: bookingResult.action,
-        confidence: bookingResult.decision.confidence,
-        step: bookingResult.decision.bookingDetails?.step
-      });
-    } else {
-      // Use general AI for non-booking queries
-      aiResponse = await this.aiService.decideReply(messageContent, enhancedContext, currentBookingStep);
-      this.logger.debug('General AI response', {
-        action: aiResponse.action,
-        confidence: aiResponse.decision.confidence
-      });
-    }
-
-    // Process the response
-    if (aiResponse.action === 'ai' && aiResponse.decision.answer) {
-      this.logger.log(
-        `AI decided to reply with confidence: ${aiResponse.decision.confidence}, booking flow: ${shouldHandleBooking}`
-      );
-
-      const systemUserId = aiConfig.systemUserId;
-      let replyResult;
-
-      // Handle interactive or text response
-      try {
-        if (aiResponse.decision.interactiveList) {
-          const whatsappInteractive = this.convertToWhatsAppInteractive(
-            aiResponse.decision.interactiveList
-          );
-          if (!whatsappInteractive) {
-            throw new Error('Failed to convert interactive list to WhatsApp format');
-          }
-          replyResult = await this.messageService.sendInteractiveMessage({
-            contactId,
-            interactiveData: whatsappInteractive
-          });
-        } else {
-          // FIX: Corrected method name from SentTextMessage to sendTextMessage
-          replyResult = await this.messageService.SentTextMessage(
-            contactId,
-            aiResponse.decision.answer,
-            conversationId,
-            systemUserId
-          );
-        }
-      } catch (error) {
-        this.logger.error('Failed to send message:', { error });
-        
-        // Send specific fallback message
-        const fallbackMessage = aiResponse.decision.interactiveList
-          ? 'Sorry, we couldn\'t process your selection. Please try again or call +971 4 388 7688.'
-          : 'Sorry, we couldn\'t process your request. Please call +971 4 388 7688 for assistance.';
-          
-        try {
-          replyResult = await this.messageService.SentTextMessage(
-            contactId,
-            fallbackMessage,
-            conversationId,
-            systemUserId
-          );
-        } catch (fallbackError) {
-          this.logger.error('Failed to send fallback message:', { fallbackError });
-        }
-        throw error;
+      // Support text and interactive message types (including button replies)
+      if (!['text', 'interactive', 'button_reply'].includes(messageType)) {
+        this.logger.debug(`Unsupported message type: ${messageType}`);
+        return;
       }
 
-      // Handle booking completion (only for booking flow)
-      if (shouldHandleBooking && aiResponse.decision.bookingDetails?.bookingComplete) {
-        await this.handleBookingCompletion(
+      if (messageContent.length < 2) {
+        this.logger.debug('Message content too short, skipping');
+        return;
+      }
+
+      // Check for existing active booking session FIRST
+      const existingSession = await this.prisma.bookingSession.findFirst({
+        where: {
           contactId,
           conversationId,
-          aiResponse.decision.bookingDetails,
-          contact,
+          bookingComplete: false,
+          expiresAt: { gt: new Date() }
+        },
+        orderBy: { updatedAt: 'desc' }
+      });
+
+      const currentBookingStep = existingSession?.step || null;
+
+      // Fetch recent messages for conversation context
+      const recentMessages = await this.prisma.message.findMany({
+        where: {
+          conversationId,
+          messageType: { in: ['TEXT', 'INTERACTIVE'] }
+        },
+        orderBy: { sentAt: 'desc' },
+        take: aiConfig.maxContextMessages || 20,
+        select: {
+          content: true,
+          direction: true,
+          messageType: true,
+          sentAt: true
+        }
+      });
+
+      // Build conversation context (limit to 4000 characters)
+      const conversationContext = recentMessages
+        .reverse()
+        .map(
+          (msg) =>
+            `${msg.direction === 'INBOUND' ? 'User' : 'Assistant'}: ${msg.content}`
+        )
+        .join('\n')
+        .slice(0, 4000);
+
+      // Get contact information
+      const contact = await this.prisma.contact.findUnique({
+        where: { id: contactId },
+        select: {
+          name: true,
+          phoneNumber: true,
+          lastBookingDetailsJson: true,
+          lastBookingSummary: true
+        }
+      });
+
+      // Build enhanced context
+      let enhancedContext = contact
+        ? `Contact: ${contact.name || 'Unknown'} (${contact.phoneNumber})\n`
+        : `Contact: Unknown\n`;
+
+      // Validate and parse lastBookingDetailsJson
+      let lastBookingDetails = {};
+      if (contact?.lastBookingDetailsJson) {
+        try {
+          lastBookingDetails =
+            typeof contact.lastBookingDetailsJson === 'string'
+              ? JSON.parse(contact.lastBookingDetailsJson)
+              : contact.lastBookingDetailsJson;
+          if (Object.keys(lastBookingDetails).length === 0) {
+            this.logger.debug(
+              'Empty lastBookingDetailsJson, treating as new user'
+            );
+          }
+        } catch (error) {
+          this.logger.warn(
+            'Invalid lastBookingDetailsJson, initializing empty',
+            {
+              error,
+              lastBookingDetailsJson: contact.lastBookingDetailsJson
+            }
+          );
+          lastBookingDetails = {};
+        }
+      }
+
+      if (contact?.lastBookingDetailsJson || contact?.lastBookingSummary) {
+        enhancedContext += `\nLast Booking:\n`;
+        if (contact.lastBookingSummary) {
+          enhancedContext += `Summary: ${contact.lastBookingSummary}\n`;
+        }
+        enhancedContext += `Details: ${JSON.stringify(lastBookingDetails)}\n`;
+      }
+      enhancedContext += `\nConversation History:\n${conversationContext}`;
+      this.logger.debug('Built AI context', { enhancedContext });
+
+      let aiResponse;
+      let shouldHandleBooking = false;
+
+      // FIRST: Detect intent with current booking step context
+      const intentResult = await this.aiService.detectIntent(
+        messageContent,
+        currentBookingStep
+      );
+      this.logger.debug(
+        `Detected intent: ${intentResult.intent} with confidence: ${intentResult.confidence}`,
+        {
+          currentBookingStep,
+          confidence: intentResult.confidence
+        }
+      );
+
+      // If user is already in booking flow OR intent is booking-related with sufficient confidence
+      if (
+        currentBookingStep ||
+        (intentResult.intent === 'start_booking' &&
+          intentResult.confidence >= 0.6)
+      ) {
+        this.logger.debug('Handling as booking request', {
+          currentBookingStep,
+          intent: intentResult.intent,
+          confidence: intentResult.confidence
+        });
+
+        // Use booking service for booking-related messages
+        const bookingResult = await this.bookingService.handleBooking(
+          contactId,
+          conversationId,
+          messageContent,
+          existingSession?.id
+        );
+
+        aiResponse = bookingResult;
+        shouldHandleBooking = true;
+
+        this.logger.debug('Booking service response', {
+          action: bookingResult.action,
+          confidence: bookingResult.decision.confidence,
+          step: bookingResult.decision.bookingDetails?.step
+        });
+      } else {
+        // Use general AI for non-booking queries
+        aiResponse = await this.aiService.decideReply(
+          messageContent,
+          enhancedContext,
+          currentBookingStep
+        );
+        this.logger.debug('General AI response', {
+          action: aiResponse.action,
+          confidence: aiResponse.decision.confidence
+        });
+      }
+
+      // Process the response
+      if (aiResponse.action === 'ai' && aiResponse.decision.answer) {
+        this.logger.log(
+          `AI decided to reply with confidence: ${aiResponse.decision.confidence}, booking flow: ${shouldHandleBooking}`
+        );
+
+        const systemUserId = aiConfig.systemUserId;
+        let replyResult;
+
+        // Handle interactive or text response
+        try {
+          if (aiResponse.decision.interactiveList) {
+            const whatsappInteractive = this.convertToWhatsAppInteractive(
+              aiResponse.decision.interactiveList
+            );
+            if (!whatsappInteractive) {
+              throw new Error(
+                'Failed to convert interactive list to WhatsApp format'
+              );
+            }
+            replyResult = await this.messageService.sendInteractiveMessage({
+              contactId,
+              interactiveData: whatsappInteractive
+            });
+          } else {
+            // FIX: Corrected method name from SentTextMessage to sendTextMessage
+            replyResult = await this.messageService.SentTextMessage(
+              contactId,
+              aiResponse.decision.answer,
+              conversationId,
+              systemUserId
+            );
+          }
+        } catch (error) {
+          this.logger.error('Failed to send message:', { error });
+
+          // Send specific fallback message
+          const fallbackMessage = aiResponse.decision.interactiveList
+            ? "Sorry, we couldn't process your selection. Please try again or call +971 4 388 7688."
+            : "Sorry, we couldn't process your request. Please call +971 4 388 7688 for assistance.";
+
+          try {
+            replyResult = await this.messageService.SentTextMessage(
+              contactId,
+              fallbackMessage,
+              conversationId,
+              systemUserId
+            );
+          } catch (fallbackError) {
+            this.logger.error('Failed to send fallback message:', {
+              fallbackError
+            });
+          }
+          throw error;
+        }
+
+        // Handle booking completion (only for booking flow)
+        if (
+          shouldHandleBooking &&
+          aiResponse.decision.bookingDetails?.bookingComplete
+        ) {
+          await this.handleBookingCompletion(
+            contactId,
+            conversationId,
+            aiResponse.decision.bookingDetails,
+            contact,
+            systemUserId
+          );
+        }
+
+        // Emit AI reply event
+        this.eventEmitter.emit(`webhook.ai-reply.${conversationId}.sent`, {
+          originalMessage: messageContent,
+          aiReply: aiResponse.decision.answer,
+          confidence: aiResponse.decision.confidence,
+          reason: aiResponse.decision.reason,
+          replyMessageId: replyResult.messageId,
+          contactId,
+          conversationId,
+          isBookingFlow: shouldHandleBooking,
+          bookingStep: aiResponse.decision.bookingDetails?.step
+        });
+      } else {
+        this.eventEmitter.emit(`webhook.ai-reply.${conversationId}.skipped`, {
+          originalMessage: messageContent,
+          confidence: aiResponse.decision.confidence,
+          reason: aiResponse.decision.reason,
+          contactId,
+          conversationId,
+          isBookingFlow: shouldHandleBooking
+        });
+      }
+    } catch (error) {
+      this.logger.error(`Error in AI auto-reply processing:`, { error });
+
+      // Fallback response to user
+      try {
+        const systemUserId = this.configService.get(
+          'app.aiAutoReply.systemUserId'
+        );
+        await this.messageService.SentTextMessage(
+          contactId,
+          "Sorry, we couldn't process your request. Please call +971 4 388 7688 for assistance.",
+          conversationId,
           systemUserId
         );
+      } catch (fallbackError) {
+        this.logger.error('Failed to send fallback message:', {
+          fallbackError
+        });
       }
 
-      // Emit AI reply event
-      this.eventEmitter.emit(`webhook.ai-reply.${conversationId}.sent`, {
+      this.eventEmitter.emit(`webhook.ai-reply.${conversationId}.error`, {
         originalMessage: messageContent,
-        aiReply: aiResponse.decision.answer,
-        confidence: aiResponse.decision.confidence,
-        reason: aiResponse.decision.reason,
-        replyMessageId: replyResult.messageId,
+        error: error.message,
         contactId,
-        conversationId,
-        isBookingFlow: shouldHandleBooking,
-        bookingStep: aiResponse.decision.bookingDetails?.step
-      });
-    } else {
-      this.eventEmitter.emit(`webhook.ai-reply.${conversationId}.skipped`, {
-        originalMessage: messageContent,
-        confidence: aiResponse.decision.confidence,
-        reason: aiResponse.decision.reason,
-        contactId,
-        conversationId,
-        isBookingFlow: shouldHandleBooking
+        conversationId
       });
     }
-  } catch (error) {
-    this.logger.error(`Error in AI auto-reply processing:`, { error });
+  }
 
-    // Fallback response to user
+  private async handleBookingCompletion(
+    contactId: string,
+    conversationId: string,
+    bookingDetails: any,
+    contact: any,
+    systemUserId: string
+  ) {
     try {
-      const systemUserId = this.configService.get('app.aiAutoReply.systemUserId');
-      await this.messageService.SentTextMessage(
-        contactId,
-        'Sorry, we couldn\'t process your request. Please call +971 4 388 7688 for assistance.',
-        conversationId,
-        systemUserId
+      this.logger.log(
+        'Booking completion detected. Updating Contact table and creating Omnisell lead...'
       );
-    } catch (fallbackError) {
-      this.logger.error('Failed to send fallback message:', { fallbackError });
-    }
 
-    this.eventEmitter.emit(`webhook.ai-reply.${conversationId}.error`, {
-      originalMessage: messageContent,
-      error: error.message,
-      contactId,
-      conversationId
-    });
-  }
-}
-// Helper method for booking completion
-private async handleBookingCompletion(
-  contactId: string,
-  conversationId: string,
-  bookingDetails: any,
-  contact: any,
-  systemUserId: string
-) {
-  try {
-    this.logger.log('Booking completion detected. Updating Contact table and creating Omnisell lead...');
+      const b = bookingDetails;
 
-    const b = bookingDetails;
+      // Validate required booking fields
+      if (
+        !b.time ||
+        !b.date ||
+        !b.service ||
+        !b.petName ||
+        !b.species ||
+        !b.gender
+      ) {
+        this.logger.warn('Incomplete booking details', { bookingDetails: b });
 
-    // Validate required booking fields
-    if (!b.time || !b.date || !b.service || !b.petName || !b.species || !b.gender) {
-      this.logger.warn('Incomplete booking details', { bookingDetails: b });
-      
-      const missingFields: string[] = [];
-      if (!b.petName) missingFields.push('pet name');
-      if (!b.species) missingFields.push('species (dog/cat)');
-      if (!b.gender) missingFields.push('gender');
-      if (!b.service) missingFields.push('service');
-      if (!b.date) missingFields.push('date');
-      if (!b.time) missingFields.push('time');
-      
-      await this.messageService.SentTextMessage(
-        contactId,
-        `Please provide the missing details: ${missingFields.join(', ')}.`,
-        conversationId,
-        systemUserId
-      );
-      return;
-    }
+        const missingFields: string[] = [];
+        if (!b.petName) missingFields.push('pet name');
+        if (!b.species) missingFields.push('species (dog/cat)');
+        if (!b.gender) missingFields.push('gender');
+        if (!b.service) missingFields.push('service');
+        if (!b.date) missingFields.push('date');
+        if (!b.time) missingFields.push('time');
 
-    // Generate booking summary with properly formatted time
-    const formattedTime = this.formatTimeForDisplay(b.time);
-    const bookingSummary =
-      `${b.ownerName || contact?.name || 'A client'} booked an appointment ` +
-      `for their ${b.gender} ${b.species} ${b.petName} ` +
-      `for ${b.service} ` +
-      `on ${b.date} ` +
-      `at ${formattedTime}` +
-      (b.consultant ? ` with ${b.consultant}` : '').trim();
-
-    // Update Contact table with the latest booking details
-    await this.prisma.contact.update({
-      where: { id: contactId },
-      data: {
-        lastBookingDetailsJson: b,
-        lastBookingSummary: bookingSummary.slice(0, 500)
+        await this.messageService.SentTextMessage(
+          contactId,
+          `Please provide the missing details: ${missingFields.join(', ')}.`,
+          conversationId,
+          systemUserId
+        );
+        return;
       }
-    });
 
-    this.logger.debug('Updated Contact table with booking details', {
-      contactId,
-      bookingSummary,
-      bookingDetails: b
-    });
+      // Generate booking summary with properly formatted time
+      const formattedTime = this.formatTimeForDisplay(b.time);
+      const bookingSummary =
+        `${b.ownerName || contact?.name || 'A client'} booked an appointment ` +
+        `for their ${b.gender} ${b.species} ${b.petName} ` +
+        `for ${b.service} ` +
+        `on ${b.date} ` +
+        `at ${formattedTime}` +
+        (b.consultant ? ` with ${b.consultant}` : '').trim();
 
-    // Create Omnisell lead
-    const note = bookingSummary;
-    const res = await this.createOmnisellLead(
-      contact?.name || 'WhatsApp User',
-      contact?.phoneNumber || '',
-      note
-    );
+      // Update Contact table with the latest booking details
+      await this.prisma.contact.update({
+        where: { id: contactId },
+        data: {
+          lastBookingDetailsJson: b,
+          lastBookingSummary: bookingSummary.slice(0, 500)
+        }
+      });
 
-    await this.handleCreateBooking(
-      contact?.name || 'WhatsApp User',
-      b.petName,
-      contact?.phoneNumber || '',
-      note,
-      b.date,
-      b.time,
-      res.data.id || res.id,
-      b.gender
-    );
+      this.logger.debug('Updated Contact table with booking details', {
+        contactId,
+        bookingSummary,
+        bookingDetails: b
+      });
 
-  } catch (e: any) {
-    this.logger.error('Failed to process booking completion or create Omnisell lead:', {
-      error: e?.response?.data || e?.message || e
-    });
-    throw e; // Re-throw to be handled by main catch block
+      // Create Omnisell lead
+      const note = bookingSummary;
+      const res = await this.createOmnisellLead(
+        contact?.name || 'WhatsApp User',
+        contact?.phoneNumber || '',
+        note
+      );
+
+      await this.handleCreateBooking(
+        contact?.name || 'WhatsApp User',
+        b.petName,
+        contact?.phoneNumber || '',
+        note,
+        b.date,
+        b.time,
+        res.data.id || res.id,
+        b.gender
+      );
+    } catch (e: any) {
+      this.logger.error(
+        'Failed to process booking completion or create Omnisell lead:',
+        {
+          error: e?.response?.data || e?.message || e
+        }
+      );
+      throw e; // Re-throw to be handled by main catch block
+    }
   }
-}
-
-
 
   private async handleCreateBooking(
     name: string,
-    pet_name:string,
+    pet_name: string,
     phoneNumber: string,
     note: string,
     date: any,
     time: any,
-    leadId?:string,
-    pet_gender?:string,
+    leadId?: string,
+    pet_gender?: string,
     species?: string
-   
   ) {
     try {
-      species = species?.toLocaleLowerCase()
-      const petTypeId = species === 'Dog' ? 'ce0ca1bc-29d1-4dda-a107-b87d5586b90d' : '94896281-f81d-47d3-b94b-01cbbda53dc0';
+      species = species?.toLocaleLowerCase();
+      const petTypeId =
+        species === 'Dog'
+          ? 'ce0ca1bc-29d1-4dda-a107-b87d5586b90d'
+          : '94896281-f81d-47d3-b94b-01cbbda53dc0';
       const url =
         'https://console.omnisellcrm.com/api/bookings?org_api_token=a458b89befb9f0476b9f82453b1999fc29e6eff5c70364c158b3469b68e2504a';
       const payload = {
@@ -1235,18 +1285,16 @@ private async handleBookingCompletion(
         booking_date: date,
         booking_time: time,
         requirements: note + 'Source: Whatsapp',
-        lead_id:leadId || null,
-        pet_gender:pet_gender || null,
+        lead_id: leadId || null,
+        pet_gender: pet_gender || null,
         pet_name,
-         entity_name:pet_name,
-        create_pet_if_not_exists:true,
+        entity_name: pet_name,
+        create_pet_if_not_exists: true,
         pet_type_id: petTypeId
       };
       //  this.logger.debug("Payload:", payload)
       const res = await axios.post(url, payload, { timeout: 5000 });
-         this.logger.log(
-        `Created booking for ${phoneNumber}: ${res.status}`
-      );
+      this.logger.log(`Created booking for ${phoneNumber}: ${res.status}`);
       return res.data;
     } catch (error) {
       this.logger.error(
@@ -1262,13 +1310,14 @@ private async handleBookingCompletion(
     note: string
   ) {
     try {
-      const url = 'https://console.omnisellcrm.com/api/bookings/create-appointment';
+      const url =
+        'https://console.omnisellcrm.com/api/bookings/create-appointment';
       const payload = {
         name,
         orgid: 'TA-4EB1S',
         branchid: '6f3e49e7-6ae9-4cc2-a334-df90b09505ca',
         phone_number: phoneNumber,
-        source_name:"Whatsapp",
+        source_name: 'Whatsapp',
         note
       } as any;
 
@@ -1290,7 +1339,6 @@ private async handleBookingCompletion(
     }
   }
 
-
   private convertToWhatsAppInteractive(interactiveList: any): any {
     try {
       // Check if this should be buttons or list format
@@ -1309,7 +1357,10 @@ private async handleBookingCompletion(
               type: 'reply',
               reply: {
                 id: button.reply.id,
-                title: button.reply.title.length > 20 ? button.reply.title.substring(0, 17) + '...' : button.reply.title
+                title:
+                  button.reply.title.length > 20
+                    ? button.reply.title.substring(0, 17) + '...'
+                    : button.reply.title
               }
             }))
           }
@@ -1353,12 +1404,12 @@ private async handleBookingCompletion(
                   if (title.length > 24) {
                     title = title.substring(0, 21) + '...';
                   }
-                  
+
                   const rowObj: any = {
                     id: row.id,
                     title: title
                   };
-                  
+
                   // Add description if provided and within limits
                   if (row.description) {
                     // WhatsApp has a 72 character limit for descriptions
@@ -1368,7 +1419,7 @@ private async handleBookingCompletion(
                     }
                     rowObj.description = description;
                   }
-                  
+
                   return rowObj;
                 })
               })) || []
@@ -1421,21 +1472,27 @@ private async handleBookingCompletion(
   private formatTimeForDisplay(timeStr: string): string {
     try {
       // If already in 12-hour format with AM/PM, return as is
-      if (timeStr.toLowerCase().includes('am') || timeStr.toLowerCase().includes('pm')) {
+      if (
+        timeStr.toLowerCase().includes('am') ||
+        timeStr.toLowerCase().includes('pm')
+      ) {
         return timeStr;
       }
-      
+
       // Convert 24-hour format to 12-hour format
       const [hours, minutes] = timeStr.split(':').map(Number);
       if (isNaN(hours) || isNaN(minutes)) {
         return timeStr; // Return original if invalid format
       }
-      
+
       const period = hours >= 12 ? 'PM' : 'AM';
       const displayHours = hours % 12 || 12;
       return `${displayHours}:${minutes.toString().padStart(2, '0')} ${period}`;
     } catch (error) {
-      this.logger.warn('Error formatting time for display', { timeStr, error: error.message });
+      this.logger.warn('Error formatting time for display', {
+        timeStr,
+        error: error.message
+      });
       return timeStr; // Fallback to original string
     }
   }

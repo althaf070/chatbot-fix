@@ -1,14 +1,92 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { SlotService, SlotAvailability } from './slot.service';
 import { DateUtil } from '../../util/date.util';
-import { AiDecision, PetSpecies, PetGender, Intent } from './types';
+import { AiDecision, PetSpecies, PetGender, Intent, BookingStep, AiMode } from './types';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AiService } from './ai.service';
-import { AiMode, BookingStep } from './types';
+
+
+// Define the booking context
+interface BookingContext {
+  sessionId?: string;
+  contactId: string;
+  conversationId: string;
+  petName?: string;
+  species?: PetSpecies;
+  gender?: PetGender;
+  service?: string;
+  date?: string;
+  time?: string;
+  consultant?: string;
+  consultantId?: string;
+  note?: string;
+  bookingComplete: boolean;
+  askedQuestions: any[];
+  expiresAt: Date;
+  lastUserInput?: string;
+  error?: string;
+}
+
+// Define booking events
+type BookingEvent =
+  | { type: 'START_BOOKING' }
+  | { type: 'CONFIRM_BOOKING' }
+  | { type: 'CANCEL_BOOKING' }
+  | { type: 'PROVIDE_PET_NAME'; petName: string }
+  | { type: 'PROVIDE_SPECIES'; species: PetSpecies }
+  | { type: 'PROVIDE_GENDER'; gender: PetGender }
+  | { type: 'PROVIDE_SERVICE'; service: string }
+  | { type: 'PROVIDE_DATE'; date: string }
+  | { type: 'PROVIDE_TIME'; time: string }
+  | { type: 'RESET_BOOKING' }
+  | { type: 'HANDLE_INTERRUPTION' }
+  | { type: 'ERROR'; error: string };
+
+
+
+interface BookingSession {
+  id: string;
+  contactId: string;
+  conversationId: string;
+  step: BookingStep;
+  petName?: string | null;
+  species?: PetSpecies | null;
+  gender?: PetGender | null;
+  service?: string | null;
+  date?: string | null;
+  time?: string | null;
+  consultant?: string | null;
+  consultantId?: string | null;
+  note?: string | null;
+  bookingComplete: boolean;
+  askedQuestions: any[];
+  createdAt: Date;
+  updatedAt: Date;
+  expiresAt?: Date | null;
+  stateValue?: string;
+  stateContext?: any;
+  lastUserInput?: string; // Add this missing property
+}
 
 @Injectable()
 export class BookingService {
   private readonly logger = new Logger(BookingService.name);
+  private readonly SESSION_EXPIRY_HOURS = 24;
+
+  // Map between our state machine states and booking steps
+  private readonly stateToStepMap: Record<string, BookingStep> = {
+    'confirmingBooking': 'start',
+    'collectingPetName': 'petName',
+    'collectingSpecies': 'species',
+    'collectingGender': 'gender',
+    'collectingService': 'service',
+    'collectingDate': 'date',
+    'collectingTime': 'time',
+    'confirmingDetails': 'confirm',
+    'completed': 'confirm',
+    'cancelled': 'confirm',
+    'interrupted': 'start',
+  };
 
   constructor(
     private readonly prisma: PrismaService,
@@ -22,308 +100,570 @@ export class BookingService {
     userText: string,
     existingSessionId?: string,
   ): Promise<{ action: 'ai' | 'human'; decision: AiDecision }> {
+    this.logger.debug(`🚀 Starting booking flow`, { 
+      contactId, 
+      userText: userText.substring(0, 50),
+      existingSessionId 
+    });
+
     try {
-      const intentObj = await this.aiService.detectIntent(userText);
-
-      let session = await this.getActiveSession(contactId, conversationId, existingSessionId);
-      let decision: AiDecision;
-
-      if (session) {
-        // Re-detect intent with current step context
-        const intentObjWithContext = await this.aiService.detectIntent(userText, session.step);
-        if (intentObjWithContext.intent === 'general_query' || intentObjWithContext.intent === 'emergency') {
-          this.logger.debug(`General query detected during booking step ${session.step}`);
-          const context = this.buildContextFromSession(session);
-          const { decision: aiDecision } = await this.aiService.decideReply(userText, context, session.step);
-          decision = {
-            answer: aiDecision.answer,
-            confidence: aiDecision.confidence,
-            reason: aiDecision.reason || '',
-            mode: 'assistant',
-            bookingDetails: null,
-            interactiveList: null,
-          };
-          // Do not update session, keep the booking flow open
-        } else if (['reschedule', 'change', 'cancel'].includes(intentObjWithContext.intent)) {
-          decision = await this.handleNonBookingIntent(intentObjWithContext.intent as Intent, session);
-        } else {
-          // Assume continue booking, process deterministically
-          const { updatedSession, inputProcessed } = this.processUserInput(userText, session, session.step as BookingStep);
-          if (inputProcessed) {
-            session = updatedSession;
-            decision = await this.buildDecisionFromSession(updatedSession, userText);
-          } else {
-            // Repeat the current step question
-            decision = await this.buildDecisionFromSession(session, userText);
-            decision.answer = "Sorry, I didn't understand that. " + decision.answer;
-            decision.reason = 'Invalid input for step, repeating question';
-          }
-        }
-      } else {
-        // No session, handle based on intent
-        if (intentObj.intent === 'general_query' || intentObj.intent === 'emergency') {
-          const { decision: aiDecision } = await this.aiService.decideReply(userText);
-          decision = {
-            answer: aiDecision.answer,
-            confidence: aiDecision.confidence,
-            reason: aiDecision.reason || '',
-            mode: 'assistant',
-            bookingDetails: null,
-            interactiveList: null,
-          };
-          return { action: decision.confidence >= 0.8 ? 'ai' : 'human', decision };
-        }
-
-        if (['reschedule', 'change', 'cancel'].includes(intentObj.intent)) {
-          decision = await this.handleNonBookingIntent(intentObj.intent as Intent, null);
-          return { action: decision.confidence >= 0.8 ? 'ai' : 'human', decision };
-        }
-
-        if (intentObj.intent !== 'start_booking') {
-          decision = this.fallbackResponse('unsupported_intent');
-          return { action: 'human', decision };
-        }
-
-        // Start a new booking session
-        session = await this.prisma.bookingSession.create({
-          data: {
-            contactId,
-            conversationId,
-            step: 'PET_NAME',
-            askedQuestions: [],
-            expiresAt: DateUtil.addHours(new Date(), 24),
-          },
-        });
-
-        const { updatedSession, inputProcessed } = this.processUserInput(userText, session, 'petName');
-        session = inputProcessed ? updatedSession : session;
-        decision = await this.buildDecisionFromSession(session, userText);
-      }
-
-      // Update session if not general query, emergency, or non-booking intent
-      if (session && !['general_query', 'emergency', 'reschedule', 'change', 'cancel'].includes(intentObj.intent)) {
-        await this.prisma.bookingSession.update({
-          where: { id: session.id },
-          data: {
-            petName: session.petName,
-            species: session.species,
-            gender: session.gender,
-            service: session.service,
-            date: session.date,
-            time: session.time,
-            consultant: session.consultant,
-            consultantId: session.consultantId,
-            note: session.note,
-            bookingComplete: session.bookingComplete,
-            askedQuestions: session.askedQuestions,
-            step: session.step,
-            updatedAt: new Date(),
-          },
-        });
-      }
+      // Step 1: Get or create booking session with state
+      let session = await this.getOrCreateSession(contactId, conversationId, existingSessionId);
+      
+      // Step 2: Process user input and update state
+      const updatedSession = await this.processUserInputWithState(session, userText);
+      
+      // Step 3: Save updated session state
+      await this.saveSessionState(updatedSession);
+      
+      // Step 4: Build appropriate response based on current state
+      const decision = await this.buildDecisionFromState(updatedSession, userText);
+      
+      this.logger.debug(`✅ Booking flow completed`, {
+        sessionId: updatedSession.id,
+        state: updatedSession.stateValue,
+        step: updatedSession.step,
+        confidence: decision.confidence
+      });
 
       const action: 'ai' | 'human' = decision.confidence >= 0.8 ? 'ai' : 'human';
       return { action, decision };
+
     } catch (error) {
-      this.logger.error('Error handling booking', { error });
-      const decision = this.fallbackResponse('booking_error');
+      this.logger.error('❌ Critical booking error', { 
+        error: error.message,
+        contactId,
+        conversationId
+      });
+      
+      const decision = this.createErrorResponse('booking_processing_error');
       return { action: 'human', decision };
     }
   }
 
-  private async handleNonBookingIntent(intent: Intent, session: any): Promise<AiDecision> {
-    const answer = `For ${intent}ing your appointment, please call the clinic directly at +971 4 388 7688.`;
-    return {
-      answer,
-      confidence: 0.9,
-      reason: `${intent} request`,
-      mode: 'assistant',
-      bookingDetails: session ? { ...session } : null,
-      interactiveList: null,
-    };
+  private async getOrCreateSession(
+    contactId: string, 
+    conversationId: string, 
+    sessionId?: string
+  ): Promise<BookingSession> {
+    let session = await this.getActiveSession(contactId, conversationId, sessionId);
+    
+    if (!session) {
+      this.logger.debug('🆕 Creating new booking session with initial state');
+      session = await this.createNewSession(contactId, conversationId);
+    } else {
+      this.logger.debug('📋 Found existing session', { 
+        sessionId: session.id, 
+        state: session.stateValue,
+        step: session.step 
+      });
+    }
+
+    return session;
   }
 
-  private buildContextFromSession(session: any): string {
-    let context = `User is in booking process. Current step: ${session.step}.\n`;
-    context += `Current booking details: ${JSON.stringify(session)}\n`;
-    return context;
-  }
+  private async processUserInputWithState(
+    session: BookingSession,
+    userText: string
+  ): Promise<BookingSession> {
+    const updatedSession = { ...session };
+    updatedSession.lastUserInput = userText;
 
-  private async getActiveSession(contactId: string, conversationId: string, sessionId?: string) {
-    return this.prisma.bookingSession.findFirst({
-      where: {
-        OR: [
-          { id: sessionId },
-          { conversationId },
-        ],
-        contactId,
-        bookingComplete: false,
-        expiresAt: { gt: new Date() },
-      },
-      orderBy: { updatedAt: 'desc' },
-    });
-  }
-
-  private processUserInput(
-    userText: string,
-    session: any,
-    currentStep: BookingStep
-  ): { updatedSession: any; inputProcessed: boolean } {
-    const updatedSession = { ...session, step: currentStep };
-    const lowerText = userText.toLowerCase().trim();
-    let inputProcessed = false;
+    this.logger.debug(`🔄 Processing input in state: ${session.stateValue || 'start'}`, { userText });
 
     try {
-      switch (currentStep) {
-        case 'petName':
-          const cleanPetName = this.sanitizePetName(userText.trim());
-          if (cleanPetName && cleanPetName.length > 0) {
-            updatedSession.petName = cleanPetName;
-            inputProcessed = true;
-          }
-          break;
-
-        case 'species':
-          const detectedSpecies = this.extractSpeciesFromInput(lowerText);
-          if (detectedSpecies) {
-            updatedSession.species = detectedSpecies;
-            inputProcessed = true;
-          }
-          break;
-
-        case 'gender':
-          const detectedGender = this.extractGenderFromInput(lowerText);
-          if (detectedGender) {
-            updatedSession.gender = detectedGender;
-            inputProcessed = true;
-          }
-          break;
-
-        case 'service':
-          const detectedService = this.extractServiceFromInput(lowerText);
-          if (detectedService) {
-            updatedSession.service = detectedService;
-            inputProcessed = true;
-          }
-          break;
-
-        case 'date':
-          const slotInfo = this.extractSlotInfoFromSelection(userText);
-          if (slotInfo?.date) {
-            updatedSession.date = slotInfo.date;
-            if (slotInfo.consultant) updatedSession.consultant = slotInfo.consultant;
-            if (slotInfo.consultantId) updatedSession.consultantId = slotInfo.consultantId;
-            inputProcessed = true;
-          } else {
-            const dateTimeInfo = this.extractDateTimeFromText(lowerText);
-            if (dateTimeInfo?.date) {
-              updatedSession.date = dateTimeInfo.date;
-              inputProcessed = true;
-            }
-          }
-          break;
-
-        case 'time':
-          const timeSlotInfo = this.extractSlotInfoFromSelection(userText);
-          if (timeSlotInfo?.time) {
-            updatedSession.time = this.normalizeTime(timeSlotInfo.time);
-            if (timeSlotInfo.consultant) updatedSession.consultant = timeSlotInfo.consultant;
-            if (timeSlotInfo.consultantId) updatedSession.consultantId = timeSlotInfo.consultantId;
-            if (timeSlotInfo.slotId) updatedSession.note = `Slot ID: ${timeSlotInfo.slotId}`;
-            inputProcessed = true;
-          } else {
-            const timeInfo = this.extractDateTimeFromText(lowerText);
-            if (timeInfo?.time) {
-              updatedSession.time = this.normalizeTime(timeInfo.time);
-              inputProcessed = true;
-            }
-          }
-          break;
-
-        case 'confirm':
-          if (this.isConfirmationPositive(lowerText)) {
-            updatedSession.bookingComplete = true;
-            inputProcessed = true;
-          } else if (this.isConfirmationNegative(lowerText)) {
-            updatedSession.bookingComplete = false;
-            inputProcessed = true;
-          }
-          break;
+      // Determine the appropriate event based on user input and current state
+      const event = await this.determineEventFromStateValue(session.stateValue || 'idle', userText, session);
+      
+      if (event) {
+        // Manually handle state transitions since xstate v5 has complex API
+        const newState = this.getNextState(session.stateValue || 'idle', event);
+        
+        // Update session with new state
+        updatedSession.stateValue = newState;
+        updatedSession.step = this.stateToStepMap[newState] || 'start';
+        
+        // Apply event-specific updates to session
+        await this.applyEventToSession(updatedSession, event, userText);
+        
+        this.logger.debug(`🔄 State transition`, {
+          from: session.stateValue,
+          to: newState,
+          event: event.type
+        });
+      } else {
+        this.logger.debug('⚠️  No event determined for input', { userText });
       }
+
+      updatedSession.updatedAt = new Date();
+
     } catch (error) {
-      this.logger.error('Error processing user input', { error, userText, currentStep });
+      this.logger.error('❌ State processing error', { error: error.message });
+      updatedSession.stateValue = 'errored';
+      updatedSession.step = 'start';
     }
 
-    updatedSession.step = this.determineNextStep(updatedSession);
-
-    return { updatedSession, inputProcessed };
+    return updatedSession;
   }
 
-  private async buildDecisionFromSession(session: any, userText: string): Promise<AiDecision> {
-    const currentStep = session.step as BookingStep;
-    let decision: AiDecision = {
-      answer: '',
-      confidence: 0.9,
-      reason: 'Processing booking step',
-      mode: 'booking',
-      bookingDetails: { ...session },
-      interactiveList: null,
+  private getNextState(currentState: string, event: BookingEvent): string {
+    // Simple state transition logic based on current state and event type
+    switch (currentState) {
+      case 'idle':
+        if (event.type === 'START_BOOKING') return 'confirmingBooking';
+        break;
+      case 'confirmingBooking':
+        switch (event.type) {
+          case 'CONFIRM_BOOKING': return 'collectingPetName';
+          case 'CANCEL_BOOKING': return 'cancelled';
+          case 'PROVIDE_PET_NAME': return 'collectingSpecies';
+        }
+        break;
+      case 'collectingPetName':
+        switch (event.type) {
+          case 'PROVIDE_PET_NAME': return 'collectingSpecies';
+          case 'CANCEL_BOOKING': return 'cancelled';
+          case 'HANDLE_INTERRUPTION': return 'interrupted';
+        }
+        break;
+      case 'collectingSpecies':
+        switch (event.type) {
+          case 'PROVIDE_SPECIES': return 'collectingGender';
+          case 'CANCEL_BOOKING': return 'cancelled';
+          case 'HANDLE_INTERRUPTION': return 'interrupted';
+        }
+        break;
+      case 'collectingGender':
+        switch (event.type) {
+          case 'PROVIDE_GENDER': return 'collectingService';
+          case 'CANCEL_BOOKING': return 'cancelled';
+          case 'HANDLE_INTERRUPTION': return 'interrupted';
+        }
+        break;
+      case 'collectingService':
+        switch (event.type) {
+          case 'PROVIDE_SERVICE': return 'collectingDate';
+          case 'CANCEL_BOOKING': return 'cancelled';
+          case 'HANDLE_INTERRUPTION': return 'interrupted';
+        }
+        break;
+      case 'collectingDate':
+        switch (event.type) {
+          case 'PROVIDE_DATE': return 'collectingTime';
+          case 'CANCEL_BOOKING': return 'cancelled';
+          case 'HANDLE_INTERRUPTION': return 'interrupted';
+        }
+        break;
+      case 'collectingTime':
+        switch (event.type) {
+          case 'PROVIDE_TIME': return 'confirmingDetails';
+          case 'CANCEL_BOOKING': return 'cancelled';
+          case 'HANDLE_INTERRUPTION': return 'interrupted';
+        }
+        break;
+      case 'confirmingDetails':
+        switch (event.type) {
+          case 'CONFIRM_BOOKING': return 'completed';
+          case 'CANCEL_BOOKING': return 'cancelled';
+          case 'RESET_BOOKING': return 'collectingPetName';
+          case 'HANDLE_INTERRUPTION': return 'interrupted';
+        }
+        break;
+      case 'interrupted':
+        switch (event.type) {
+          case 'START_BOOKING': return 'confirmingBooking';
+          case 'PROVIDE_PET_NAME': return 'collectingSpecies';
+          case 'PROVIDE_SPECIES': return 'collectingGender';
+          case 'PROVIDE_GENDER': return 'collectingService';
+          case 'PROVIDE_SERVICE': return 'collectingDate';
+          case 'PROVIDE_DATE': return 'collectingTime';
+          case 'PROVIDE_TIME': return 'confirmingDetails';
+        }
+        break;
+      case 'completed':
+      case 'cancelled':
+        // Final states, no transitions
+        return currentState;
+      case 'errored':
+        if (event.type === 'RESET_BOOKING') return 'idle';
+        break;
+    }
+    
+    // Default: stay in current state
+    return currentState;
+  }
+
+  private async determineEventFromStateValue(
+    stateValue: string,
+    userText: string,
+    session: BookingSession
+  ): Promise<BookingEvent | null> {
+    const lowerText = userText.toLowerCase().trim();
+
+    this.logger.debug(`🎯 Determining event for state: ${stateValue}`, { userText });
+
+    // Handle button replies first (unambiguous)
+    if (this.isButtonReply(userText)) {
+      return this.handleButtonReplyEvent(userText, stateValue);
+    }
+
+    // Handle based on current state
+    switch (stateValue) {
+      case 'idle':
+      case 'confirmingBooking':
+        return await this.handleStartStateEvents(userText, lowerText, session);
+      
+      case 'collectingPetName':
+        return await this.handlePetNameEvents(userText, lowerText);
+      
+      case 'collectingSpecies':
+        return this.handleSpeciesEvents(userText, lowerText);
+      
+      case 'collectingGender':
+        return this.handleGenderEvents(userText, lowerText);
+      
+      case 'collectingService':
+        return this.handleServiceEvents(userText, lowerText);
+      
+      case 'collectingDate':
+        return this.handleDateEvents(userText, lowerText);
+      
+      case 'collectingTime':
+        return this.handleTimeEvents(userText, lowerText);
+      
+      case 'confirmingDetails':
+        return this.handleConfirmationEvents(userText, lowerText);
+      
+      case 'interrupted':
+        return await this.handleInterruptedStateEvents(userText, lowerText, session);
+      
+      default:
+        return null;
+    }
+  }
+
+  private async handleStartStateEvents(
+    userText: string, 
+    lowerText: string, 
+    session: BookingSession
+  ): Promise<BookingEvent | null> {
+    // Check if this is a booking intent
+    const intent = await this.aiService.detectIntent(userText);
+    
+    if (intent.intent === 'start_booking' || this.isConfirmationPositive(lowerText)) {
+      return { type: 'START_BOOKING' };
+    }
+    
+    if (this.isConfirmationNegative(lowerText)) {
+      return { type: 'CANCEL_BOOKING' };
+    }
+    
+    // Smart progression: if user provides pet name directly, skip to that step
+    const petName = await this.extractPetName(userText);
+    if (petName && !session.petName) {
+      this.logger.debug(`🎯 Direct pet name provided in start state: ${petName}`);
+      return { type: 'PROVIDE_PET_NAME', petName };
+    }
+    
+    return null;
+  }
+
+  private async handlePetNameEvents(userText: string, lowerText: string): Promise<BookingEvent | null> {
+    if (this.isConfirmationNegative(lowerText)) {
+      return { type: 'CANCEL_BOOKING' };
+    }
+    
+    const petName = await this.extractPetName(userText);
+    if (petName) {
+      return { type: 'PROVIDE_PET_NAME', petName };
+    }
+    
+    return null;
+  }
+
+  private handleSpeciesEvents(userText: string, lowerText: string): BookingEvent | null {
+    if (this.isConfirmationNegative(lowerText)) {
+      return { type: 'CANCEL_BOOKING' };
+    }
+    
+    const species = this.extractSpecies(userText);
+    if (species) {
+      return { type: 'PROVIDE_SPECIES', species };
+    }
+    
+    return null;
+  }
+
+  private handleGenderEvents(userText: string, lowerText: string): BookingEvent | null {
+    if (this.isConfirmationNegative(lowerText)) {
+      return { type: 'CANCEL_BOOKING' };
+    }
+    
+    const gender = this.extractGender(userText);
+    if (gender) {
+      return { type: 'PROVIDE_GENDER', gender };
+    }
+    
+    return null;
+  }
+
+  private handleServiceEvents(userText: string, lowerText: string): BookingEvent | null {
+    if (this.isConfirmationNegative(lowerText)) {
+      return { type: 'CANCEL_BOOKING' };
+    }
+    
+    const service = this.extractService(userText);
+    if (service) {
+      return { type: 'PROVIDE_SERVICE', service };
+    }
+    
+    return null;
+  }
+
+  private handleDateEvents(userText: string, lowerText: string): BookingEvent | null {
+    if (this.isConfirmationNegative(lowerText)) {
+      return { type: 'CANCEL_BOOKING' };
+    }
+    
+    const dateInfo = this.extractDate(userText);
+    if (dateInfo?.date) {
+      return { type: 'PROVIDE_DATE', date: dateInfo.date };
+    }
+    
+    return null;
+  }
+
+  private handleTimeEvents(userText: string, lowerText: string): BookingEvent | null {
+    if (this.isConfirmationNegative(lowerText)) {
+      return { type: 'CANCEL_BOOKING' };
+    }
+    
+    const timeInfo = this.extractTime(userText);
+    if (timeInfo?.time) {
+      return { type: 'PROVIDE_TIME', time: timeInfo.time };
+    }
+    
+    return null;
+  }
+
+  private handleConfirmationEvents(userText: string, lowerText: string): BookingEvent | null {
+    if (this.isConfirmationPositive(lowerText)) {
+      return { type: 'CONFIRM_BOOKING' };
+    }
+    
+    if (this.isConfirmationNegative(lowerText)) {
+      return { type: 'RESET_BOOKING' };
+    }
+    
+    return null;
+  }
+
+  private async handleInterruptedStateEvents(
+    userText: string, 
+    lowerText: string, 
+    session: BookingSession
+  ): Promise<BookingEvent | null> {
+    // Try to extract any booking-related information from the interruption
+    const petName = await this.extractPetName(userText);
+    if (petName && !session.petName) {
+      return { type: 'PROVIDE_PET_NAME', petName };
+    }
+    
+    const species = this.extractSpecies(userText);
+    if (species && !session.species) {
+      return { type: 'PROVIDE_SPECIES', species };
+    }
+    
+    const gender = this.extractGender(userText);
+    if (gender && !session.gender) {
+      return { type: 'PROVIDE_GENDER', gender };
+    }
+    
+    const service = this.extractService(userText);
+    if (service && !session.service) {
+      return { type: 'PROVIDE_SERVICE', service };
+    }
+    
+    // If it's clearly a booking intent, restart
+    const intent = await this.aiService.detectIntent(userText);
+    if (intent.intent === 'start_booking') {
+      return { type: 'START_BOOKING' };
+    }
+    
+    return null;
+  }
+
+  private handleButtonReplyEvent(userText: string, currentState: string): BookingEvent | null {
+    if (userText.includes('start_yes') || userText.includes('✅')) {
+      return { type: 'START_BOOKING' };
+    }
+    
+    if (userText.includes('start_no') || userText.includes('❌')) {
+      return { type: 'CANCEL_BOOKING' };
+    }
+    
+    if (userText.includes('species_dog') || userText.includes('🐕')) {
+      return { type: 'PROVIDE_SPECIES', species: PetSpecies.DOG };
+    }
+    
+    if (userText.includes('species_cat') || userText.includes('🐱')) {
+      return { type: 'PROVIDE_SPECIES', species: PetSpecies.CAT };
+    }
+    
+    if (userText.includes('gender_male') || userText.includes('♂')) {
+      return { type: 'PROVIDE_GENDER', gender: PetGender.MALE };
+    }
+    
+    if (userText.includes('gender_female') || userText.includes('♀')) {
+      return { type: 'PROVIDE_GENDER', gender: PetGender.FEMALE };
+    }
+    
+    if (userText.includes('confirm_yes')) {
+      return { type: 'CONFIRM_BOOKING' };
+    }
+    
+    if (userText.includes('confirm_no')) {
+      return { type: 'RESET_BOOKING' };
+    }
+    
+    return null;
+  }
+
+  private async applyEventToSession(
+    session: BookingSession,
+    event: BookingEvent,
+    userText: string
+  ): Promise<void> {
+    switch (event.type) {
+      case 'PROVIDE_PET_NAME':
+        session.petName = event.petName;
+        break;
+      case 'PROVIDE_SPECIES':
+        session.species = event.species;
+        break;
+      case 'PROVIDE_GENDER':
+        session.gender = event.gender;
+        break;
+      case 'PROVIDE_SERVICE':
+        session.service = event.service;
+        break;
+      case 'PROVIDE_DATE':
+        session.date = event.date;
+        break;
+      case 'PROVIDE_TIME':
+        session.time = event.time;
+        break;
+      case 'CONFIRM_BOOKING':
+        session.bookingComplete = true;
+        break;
+      case 'RESET_BOOKING':
+        // Reset all fields except petName
+        session.species = null;
+        session.gender = null;
+        session.service = null;
+        session.date = null;
+        session.time = null;
+        session.bookingComplete = false;
+        break;
+      case 'CANCEL_BOOKING':
+        session.bookingComplete = true;
+        break;
+    }
+  }
+
+  private async buildDecisionFromState(session: BookingSession, userText: string): Promise<AiDecision> {
+    const state = session.stateValue || 'idle';
+    
+    this.logger.debug(`💬 Building decision for state: ${state}`);
+
+    switch (state) {
+      case 'idle':
+      case 'confirmingBooking':
+        return this.buildStartStepDecision(session);
+      
+      case 'collectingPetName':
+        return this.buildPetNameStepDecision(session);
+      
+      case 'collectingSpecies':
+        return this.buildSpeciesStepDecision(session);
+      
+      case 'collectingGender':
+        return this.buildGenderStepDecision(session);
+      
+      case 'collectingService':
+        return this.buildServiceStepDecision(session);
+      
+      case 'collectingDate':
+        return await this.buildDateStepDecision(session);
+      
+      case 'collectingTime':
+        return await this.buildTimeStepDecision(session);
+      
+      case 'confirmingDetails':
+        return this.buildConfirmStepDecision(session);
+      
+      case 'completed':
+        return this.buildCompletedDecision(session);
+      
+      case 'cancelled':
+        return this.buildCancelledDecision(session);
+      
+      case 'interrupted':
+        return await this.buildInterruptedDecision(session, userText);
+      
+      case 'errored':
+        return this.createErrorResponse('state_machine_error');
+      
+      default:
+        return this.createErrorResponse('unknown_state');
+    }
+  }
+
+  // ========== DECISION BUILDERS ==========
+
+  private buildStartStepDecision(session: BookingSession): AiDecision {
+    const interactiveList = {
+      headerText: `Book an Appointment`,
+      bodyText: `I'd be happy to help you book an appointment at The Ark Animal Clinic! Would you like to proceed with booking?`,
+      footerText: 'Select an option to continue',
+      buttonText: 'Start Booking',
+      interactiveType: 'button' as const,
+      buttons: [
+        { type: 'reply' as const, reply: { id: 'start_yes', title: '✅ Yes, Book Appointment' } },
+        { type: 'reply' as const, reply: { id: 'start_no', title: '❌ No, Cancel' } },
+      ],
+      sections: [],
     };
 
-    decision = await this.buildDecisionForStep(currentStep, session, userText, decision);
-
-    return decision;
+    return {
+      answer: interactiveList.bodyText,
+      confidence: 0.95,
+      reason: 'awaiting_booking_confirmation',
+      mode: 'booking',
+      bookingDetails: this.mapSessionToBookingDetails(session),
+      interactiveList,
+    };
   }
 
-  private async buildDecisionForStep(
-    step: BookingStep,
-    session: any,
-    userText: string,
-    decision: AiDecision
-  ): Promise<AiDecision> {
-    switch (step) {
-      case 'petName':
-        decision.answer = "Please tell me your pet's name.";
-        decision.reason = 'Collecting pet name for booking';
-        break;
-      case 'species':
-        decision = this.handleSpeciesStep(session);
-        break;
-      case 'gender':
-        decision = this.handleGenderStep(session);
-        break;
-      case 'service':
-        decision = this.handleServiceStep(session);
-        break;
-      case 'date':
-        decision = await this.handleDateStep(session);
-        break;
-      case 'time':
-        decision = await this.handleTimeStep(session);
-        break;
-      case 'confirm':
-        decision = this.handleConfirmStep(session, userText);
-        break;
-      default:
-        decision.answer = "Let's continue with your booking.";
-        decision.reason = 'Continuing booking process';
-        break;
-    }
-
-    if (step === 'time' && session.time && session.date && session.service && session.petName && session.species && session.gender && !session.bookingComplete) {
-      if (decision.bookingDetails) {
-        decision.bookingDetails.step = 'confirm';
-      }
-    }
-
-    return decision;
+  private buildPetNameStepDecision(session: BookingSession): AiDecision {
+    return {
+      answer: session.petName ? 
+        `Great! ${session.petName} is a lovely name. Now let's find out what type of pet ${session.petName} is.` :
+        "Please tell me your pet's name.",
+      confidence: session.petName ? 0.95 : 0.9,
+      reason: session.petName ? 'pet_name_received' : 'awaiting_pet_name',
+      mode: 'booking',
+      bookingDetails: this.mapSessionToBookingDetails(session),
+      interactiveList: null,
+    };
   }
 
-  private handleSpeciesStep(session: any): AiDecision {
-    const displayPetName = session.petName ? session.petName.replace(/[<>"'&]/g, '').trim() : 'your pet';
+  private buildSpeciesStepDecision(session: BookingSession): AiDecision {
+    const displayPetName = session.petName || 'your pet';
+    
     const interactiveList = {
       headerText: `Pet Type for ${displayPetName}`,
-      bodyText: `What type of pet is ${displayPetName}? Please select from the buttons below:`,
+      bodyText: `What type of pet is ${displayPetName}?`,
       footerText: 'Choose the option that best describes your pet',
       buttonText: 'Select Pet Type',
       interactiveType: 'button' as const,
@@ -337,19 +677,20 @@ export class BookingService {
     return {
       answer: interactiveList.bodyText,
       confidence: 0.95,
-      reason: 'Presenting pet species options as interactive buttons',
+      reason: 'awaiting_species_selection',
       mode: 'booking',
-      bookingDetails: { ...session, step: 'species' },
+      bookingDetails: this.mapSessionToBookingDetails(session),
       interactiveList,
     };
   }
 
-  private handleGenderStep(session: any): AiDecision {
-    const displayPetName = session.petName ? session.petName.replace(/[<>"'&]/g, '').trim() : 'your pet';
-    const species = session.species ? session.species.charAt(0).toUpperCase() + session.species.slice(1) : 'pet';
+  private buildGenderStepDecision(session: BookingSession): AiDecision {
+    const displayPetName = session.petName || 'your pet';
+    const species = session.species ? session.species.toLowerCase() : 'pet';
+    
     const interactiveList = {
       headerText: `Pet Gender for ${displayPetName}`,
-      bodyText: `What is ${displayPetName}'s gender? Please select from the buttons below:`,
+      bodyText: `What is ${displayPetName}'s gender?`,
       footerText: 'Choose the option that best describes your pet',
       buttonText: 'Select Gender',
       interactiveType: 'button' as const,
@@ -363,29 +704,29 @@ export class BookingService {
     return {
       answer: interactiveList.bodyText,
       confidence: 0.95,
-      reason: 'Presenting pet gender options as interactive buttons',
+      reason: 'awaiting_gender_selection',
       mode: 'booking',
-      bookingDetails: { ...session, step: 'gender' },
+      bookingDetails: this.mapSessionToBookingDetails(session),
       interactiveList,
     };
   }
 
-  private handleServiceStep(session: any): AiDecision {
+  private buildServiceStepDecision(session: BookingSession): AiDecision {
     const services = [
-      'wellness',
-      'vaccinations',
-      'diagnostics',
-      'surgery',
-      'dental',
-      'grooming',
-      'boarding',
-      'home visits',
-      'pick-up/drop-off',
+      'Wellness Checkup',
+      'Vaccinations', 
+      'Diagnostics',
+      'Surgery',
+      'Dental Care',
+      'Grooming',
+      'Boarding',
+      'Home Visits',
+      'Pick-up/Drop-off',
     ];
 
     const interactiveList = {
       headerText: `Services for ${session.petName || 'your pet'}`,
-      bodyText: `Please select a service for ${session.petName || 'your pet'} (${session.species || 'pet'}):`,
+      bodyText: `Please select a service for ${session.petName || 'your pet'}:`,
       footerText: 'Tap to select a service',
       buttonText: 'Choose Service',
       interactiveType: 'list' as const,
@@ -394,8 +735,8 @@ export class BookingService {
           title: 'Available Services',
           rows: services.map((service, index) => ({
             id: `service_${index}`,
-            title: service.charAt(0).toUpperCase() + service.slice(1),
-            description: `Book ${service} for ${session.petName || 'your pet'}`,
+            title: service,
+            description: `Book ${service.toLowerCase()} for ${session.petName || 'your pet'}`,
           })),
         },
       ],
@@ -404,14 +745,14 @@ export class BookingService {
     return {
       answer: interactiveList.bodyText,
       confidence: 0.9,
-      reason: 'Presenting service options',
+      reason: 'awaiting_service_selection',
       mode: 'booking',
-      bookingDetails: { ...session, step: 'service' },
+      bookingDetails: this.mapSessionToBookingDetails(session),
       interactiveList,
     };
   }
 
-  private async handleDateStep(session: any): Promise<AiDecision> {
+  private async buildDateStepDecision(session: BookingSession): Promise<AiDecision> {
     const slots = await this.slotService.getNextDaysSlots(5);
     const availableSlots = slots.filter((slot) => slot.consultantSlots.some((cs) => cs.times.length > 0));
 
@@ -419,21 +760,21 @@ export class BookingService {
       return {
         answer: 'No slots available for the next 5 days. Please call +971 4 388 7688 to schedule.',
         confidence: 0.9,
-        reason: 'No available slots',
+        reason: 'no_available_slots',
         mode: 'booking',
-        bookingDetails: { ...session, step: 'date' },
+        bookingDetails: this.mapSessionToBookingDetails(session),
         interactiveList: null,
       };
     }
 
-    const interactiveList = this.createInteractiveSlotsList(availableSlots, session.petName);
+    const interactiveList = this.createInteractiveSlotsList(availableSlots, session.petName || undefined);
     if (!interactiveList) {
       return {
-        answer: 'Unable to fetch slots. Please call +971 4 388 7688 to schedule.',
+        answer: 'Unable to fetch available slots. Please call +971 4 388 7688 to schedule.',
         confidence: 0.7,
-        reason: 'Slot list creation error',
+        reason: 'slot_fetch_error',
         mode: 'booking',
-        bookingDetails: { ...session, step: 'date' },
+        bookingDetails: this.mapSessionToBookingDetails(session),
         interactiveList: null,
       };
     }
@@ -441,21 +782,21 @@ export class BookingService {
     return {
       answer: interactiveList.bodyText,
       confidence: 0.9,
-      reason: 'Presenting available dates',
+      reason: 'awaiting_date_selection',
       mode: 'booking',
-      bookingDetails: { ...session, step: 'date' },
+      bookingDetails: this.mapSessionToBookingDetails(session),
       interactiveList,
     };
   }
 
-  private async handleTimeStep(session: any): Promise<AiDecision> {
-    if (!session?.date) {
+  private async buildTimeStepDecision(session: BookingSession): Promise<AiDecision> {
+    if (!session.date) {
       return {
         answer: 'Please select a date first.',
         confidence: 0.9,
-        reason: 'Missing date',
+        reason: 'missing_date',
         mode: 'booking',
-        bookingDetails: { ...session, step: 'date' },
+        bookingDetails: this.mapSessionToBookingDetails({ ...session, date: undefined }),
         interactiveList: await this.getFallbackDateList(session),
       };
     }
@@ -465,21 +806,21 @@ export class BookingService {
       return {
         answer: `No slots available on ${session.date}. Would you like to choose another date?`,
         confidence: 0.9,
-        reason: 'No slots for selected date',
+        reason: 'no_slots_for_date',
         mode: 'booking',
-        bookingDetails: { ...session, step: 'date', date: undefined },
+        bookingDetails: this.mapSessionToBookingDetails({ ...session, date: undefined }),
         interactiveList: await this.getFallbackDateList(session),
       };
     }
 
-    const interactiveList = this.createInteractiveSlotsList([slot], session.petName);
+    const interactiveList = this.createInteractiveSlotsList([slot], session.petName || undefined);
     if (!interactiveList) {
       return {
-        answer: 'Unable to create time slot list. Please call +971 4 388 7688 to schedule.',
+        answer: 'Unable to fetch time slots. Please call +971 4 388 7688 to schedule.',
         confidence: 0.7,
-        reason: 'Time slot list creation error',
+        reason: 'time_slot_error',
         mode: 'booking',
-        bookingDetails: { ...session, step: 'date' },
+        bookingDetails: this.mapSessionToBookingDetails(session),
         interactiveList: null,
       };
     }
@@ -487,65 +828,18 @@ export class BookingService {
     return {
       answer: interactiveList.bodyText,
       confidence: 0.9,
-      reason: 'Presenting available times',
+      reason: 'awaiting_time_selection',
       mode: 'booking',
-      bookingDetails: { ...session, step: 'time' },
+      bookingDetails: this.mapSessionToBookingDetails(session),
       interactiveList,
     };
   }
 
-  private handleConfirmStep(session: any, userText: string): AiDecision {
-    const lowerText = userText.toLowerCase();
-
-    const validationResult = this.validateBookingDetails(session);
-    if (!validationResult.isValid) {
-      return {
-        answer: `Please provide the missing information: ${validationResult.missingFields.join(', ')}.`,
-        confidence: 0.9,
-        reason: 'Missing required booking details',
-        mode: 'booking',
-        bookingDetails: { ...session, step: validationResult.nextStep },
-        interactiveList: null,
-      };
-    }
-
-    if (this.isConfirmationPositive(lowerText)) {
-      const petName = session.petName || 'your pet';
-      const serviceName = session.service || 'appointment';
-      const formattedDate = this.formatDateForUserDisplay(session.date);
-      const formattedTime = this.formatTimeForUserDisplay(session.time);
-      const doctorName = session.consultant || 'our veterinary team';
-
-      return {
-        answer: `🎉 Wonderful! Your ${serviceName} appointment for ${petName} on ${formattedDate} at ${formattedTime} has been successfully booked!
-
-We're excited to see ${petName}.
-👨‍⚕️ ${doctorName} will be ready to help!
-
-Our team will contact you soon.
-📍 The Ark Animal Clinic - Binghatti Pearls Building, Shop 5, Nad Hessa, Dubai Silicon Oasis
-Emergency: +971 50 853 6277 | Clinic: +971 4 388 7688`,
-        confidence: 1.0,
-        reason: 'Booking confirmed',
-        mode: 'booking',
-        bookingDetails: { ...session, bookingComplete: true, step: 'confirm' },
-        interactiveList: null,
-      };
-    } else if (this.isConfirmationNegative(lowerText)) {
-      return {
-        answer: `No problem! Let's start over. Please provide your pet's name.`,
-        confidence: 0.9,
-        reason: 'User declined confirmation, restarting booking',
-        mode: 'booking',
-        bookingDetails: { ...session, bookingComplete: false, step: 'petName' },
-        interactiveList: null,
-      };
-    }
-
+  private buildConfirmStepDecision(session: BookingSession): AiDecision {
     const petName = session.petName || 'your pet';
     const serviceName = session.service || 'appointment';
-    const formattedDate = this.formatDateForUserDisplay(session.date);
-    const formattedTime = this.formatTimeForUserDisplay(session.time);
+    const formattedDate = session.date ? this.formatDateForUserDisplay(session.date) : 'unknown date';
+    const formattedTime = session.time ? this.formatTimeForUserDisplay(session.time) : 'unknown time';
     const doctorInfo = session.consultant ? ` with ${session.consultant}` : '';
 
     const interactiveList = {
@@ -555,8 +849,8 @@ Emergency: +971 50 853 6277 | Clinic: +971 4 388 7688`,
       buttonText: 'Confirm Booking',
       interactiveType: 'button' as const,
       buttons: [
-        { type: 'reply' as const, reply: { id: 'confirm_yes', title: '✓ Yes, Confirm' } },
-        { type: 'reply' as const, reply: { id: 'confirm_no', title: '✗ No, Make Changes' } },
+        { type: 'reply' as const, reply: { id: 'confirm_yes', title: '✅ Yes, Confirm Booking' } },
+        { type: 'reply' as const, reply: { id: 'confirm_no', title: '❌ No, Make Changes' } },
       ],
       sections: [],
     };
@@ -564,166 +858,256 @@ Emergency: +971 50 853 6277 | Clinic: +971 4 388 7688`,
     return {
       answer: interactiveList.bodyText,
       confidence: 0.9,
-      reason: 'Awaiting booking confirmation',
+      reason: 'awaiting_booking_confirmation',
       mode: 'booking',
-      bookingDetails: { ...session, step: 'confirm' },
+      bookingDetails: this.mapSessionToBookingDetails(session),
       interactiveList,
     };
   }
 
-  private sanitizePetName(petName: string): string {
-    return petName
-      .replace(/[^a-zA-Z0-9\s\-\.\'À-\u017F]/g, '')
-      .trim()
-      .substring(0, 50);
+  private buildCompletedDecision(session: BookingSession): AiDecision {
+    const petName = session.petName || 'your pet';
+    const serviceName = session.service || 'appointment';
+    const formattedDate = session.date ? this.formatDateForUserDisplay(session.date) : 'unknown date';
+    const formattedTime = session.time ? this.formatTimeForUserDisplay(session.time) : 'unknown time';
+    const doctorName = session.consultant || 'our veterinary team';
+
+    return {
+      answer: `🎉 Wonderful! Your ${serviceName} appointment for ${petName} on ${formattedDate} at ${formattedTime} has been successfully booked!
+
+We're excited to see ${petName}.
+👨‍⚕️ ${doctorName} will be ready to help!
+
+Our team will contact you soon.
+📍 The Ark Animal Clinic - Binghatti Pearls Building, Shop 5, Nad Hessa, Dubai Silicon Oasis
+Emergency: +971 50 853 6277 | Clinic: +971 4 388 7688`,
+      confidence: 1.0,
+      reason: 'booking_completed',
+      mode: 'booking',
+      bookingDetails: this.mapSessionToBookingDetails(session),
+      interactiveList: null,
+    };
   }
 
-  private extractSpeciesFromInput(lowerText: string): PetSpecies | null {
-    if (/\b(dog|dogs|puppy|puppies|canine)\b/i.test(lowerText) || lowerText.includes('species_dog') || lowerText.includes('🐕')) {
+  private buildCancelledDecision(session: BookingSession): AiDecision {
+    return {
+      answer: "No problem! If you change your mind, I'm here to help you book an appointment anytime.",
+      confidence: 0.9,
+      reason: 'booking_cancelled',
+      mode: 'assistant',
+      bookingDetails: null,
+      interactiveList: null,
+    };
+  }
+
+  private async buildInterruptedDecision(session: BookingSession, userText: string): Promise<AiDecision> {
+    // Use AI to handle the interruption naturally
+    const context = this.buildContextFromSession(session);
+    const aiResponse = await this.aiService.decideReply(userText, context, session.step);
+
+    return {
+      answer: aiResponse.decision.answer,
+      confidence: aiResponse.decision.confidence,
+      reason: 'interruption_handled',
+      mode: 'assistant',
+      bookingDetails: this.mapSessionToBookingDetails(session),
+      interactiveList: null,
+    };
+  }
+
+  // ========== CORE HELPER METHODS ==========
+
+  private async getActiveSession(contactId: string, conversationId: string, sessionId?: string): Promise<BookingSession | null> {
+    return this.prisma.bookingSession.findFirst({
+      where: {
+        OR: [
+          { id: sessionId },
+          { conversationId },
+        ],
+        contactId,
+        bookingComplete: false,
+        expiresAt: { gt: new Date() },
+      },
+      orderBy: { updatedAt: 'desc' },
+    }) as Promise<BookingSession | null>;
+  }
+
+  private async createNewSession(contactId: string, conversationId: string): Promise<BookingSession> {
+    return this.prisma.bookingSession.create({
+      data: {
+        contactId,
+        conversationId: conversationId || null, // Fix the type incompatibility
+        step: 'start',
+        askedQuestions: [],
+        expiresAt: DateUtil.addHours(new Date(), this.SESSION_EXPIRY_HOURS),
+        bookingComplete: false,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      },
+    }) as unknown as Promise<BookingSession>;
+  }
+
+  private async saveSessionState(session: BookingSession): Promise<void> {
+    await this.prisma.bookingSession.update({
+      where: { id: session.id },
+      data: {
+        step: session.step,
+        petName: session.petName,
+        species: session.species,
+        gender: session.gender,
+        service: session.service,
+        date: session.date,
+        time: session.time,
+        bookingComplete: session.bookingComplete,
+        // Remove stateContext as it's not in the Prisma schema
+        updatedAt: new Date(),
+      },
+    });
+  }
+
+  private mapSessionToBookingDetails(session: BookingSession): AiDecision['bookingDetails'] {
+    return {
+      id: session.id,
+      contactId: session.contactId,
+      conversationId: session.conversationId,
+      step: session.step,
+      petName: session.petName,
+      species: session.species,
+      gender: session.gender,
+      service: session.service,
+      date: session.date,
+      time: session.time,
+      consultant: session.consultant,
+      consultantId: session.consultantId,
+      note: session.note,
+      bookingComplete: session.bookingComplete,
+      askedQuestions: session.askedQuestions,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+      expiresAt: session.expiresAt,
+    };
+  }
+
+  private buildContextFromSession(session: BookingSession): string {
+    let context = `User is in booking process. Current step: ${session.step}.\n`;
+    context += `Current booking details: ${JSON.stringify(session)}\n`;
+    return context;
+  }
+
+  // ========== EXTRACTION & VALIDATION METHODS ==========
+
+  private async extractPetName(userText: string): Promise<string | null> {
+    try {
+      const aiExtraction = await this.aiService.extractPetName(userText);
+      if (aiExtraction.petName && aiExtraction.confidence > 0.7) {
+        const sanitized = this.sanitizePetName(aiExtraction.petName);
+        if (sanitized && this.isValidPetName(sanitized)) {
+          return sanitized;
+        }
+      }
+    } catch (error) {
+      this.logger.debug('AI pet name extraction failed');
+    }
+
+    // Fallback pattern matching
+    const patterns = [
+      /(?:my|the) (?:pet|dog|cat)(?:'s name)? (?:is|called)?\s+([a-zA-Z][a-zA-Z\s]{1,20})/i,
+      /(?:name is|called)\s+([a-zA-Z][a-zA-Z\s]{1,20})/i,
+      /^([a-zA-Z]{2,20})$/i
+    ];
+
+    for (const pattern of patterns) {
+      const match = userText.match(pattern);
+      if (match && match[1]) {
+        const name = this.sanitizePetName(match[1].trim());
+        if (name && this.isValidPetName(name)) {
+          return name;
+        }
+      }
+    }
+
+    return null;
+  }
+
+  private extractSpecies(userText: string): PetSpecies | null {
+    const lowerText = userText.toLowerCase();
+    if (userText.includes('🐕') || userText.includes('species_dog') || lowerText.includes('dog')) {
       return PetSpecies.DOG;
-    } else if (/\b(cat|cats|kitten|kittens|feline)\b/i.test(lowerText) || lowerText.includes('species_cat') || lowerText.includes('🐱')) {
+    }
+    if (userText.includes('🐱') || userText.includes('species_cat') || lowerText.includes('cat')) {
       return PetSpecies.CAT;
     }
     return null;
   }
 
-  private extractGenderFromInput(lowerText: string): PetGender | null {
-    if (/\b(male|boy|man|him|he)\b/i.test(lowerText) || lowerText.includes('gender_male') || lowerText.includes('♂')) {
+  private extractGender(userText: string): PetGender | null {
+    const lowerText = userText.toLowerCase();
+    if (userText.includes('♂') || userText.includes('gender_male') || lowerText.includes('male')) {
       return PetGender.MALE;
-    } else if (/\b(female|girl|woman|her|she)\b/i.test(lowerText) || lowerText.includes('gender_female') || lowerText.includes('♀')) {
+    }
+    if (userText.includes('♀') || userText.includes('gender_female') || lowerText.includes('female')) {
       return PetGender.FEMALE;
     }
     return null;
   }
 
-  private extractServiceFromInput(lowerText: string): string | null {
+  private extractService(userText: string): string | null {
     const services = [
-      'wellness',
-      'vaccinations',
-      'diagnostics',
-      'surgery',
-      'dental',
-      'grooming',
-      'boarding',
-      'home visits',
-      'pick-up/drop-off',
-      'deworming',
-      'emergency',
+      'wellness', 'vaccinations', 'diagnostics', 'surgery', 'dental',
+      'grooming', 'boarding', 'home visits', 'pick-up/drop-off'
     ];
-    return services.find((service) => lowerText.includes(service)) || null;
+    const lowerText = userText.toLowerCase();
+    return services.find(service => lowerText.includes(service)) || null;
   }
 
-  private extractSlotInfoFromSelection(userText: string): {
-    consultant?: string;
-    consultantId?: string;
-    date?: string;
-    time?: string;
-    slotId?: string;
-  } | null {
-    const slotIdMatch = userText.match(/slot_([0-9-]+)_([0-9:]+)_([a-f0-9-]+)/i);
-    if (slotIdMatch) {
-      const [, date, time, consultantId] = slotIdMatch;
-      return {
-        slotId: slotIdMatch[0],
-        date,
-        time,
-        consultantId,
-      };
-    }
-    return null;
-  }
-
-  private extractDateTimeFromText(lowerText: string): { date?: string; time?: string } | null {
-    const dateMatch = lowerText.match(/\b(202[0-5]-\d{2}-\d{2}|tomorrow|next\s+\w+day)\b/i);
-    const timeMatch = lowerText.match(/\b(\d{1,2}:\d{2}\s*(?:am|pm)?)\b/i);
-
-    const result: { date?: string; time?: string } = {};
-
+  private extractDate(userText: string): { date?: string } | null {
+    const dateMatch = userText.match(/\b(202[0-9]-\d{2}-\d{2}|tomorrow)\b/i);
     if (dateMatch) {
       if (dateMatch[0].toLowerCase() === 'tomorrow') {
         const tomorrow = new Date();
         tomorrow.setDate(tomorrow.getDate() + 1);
-        result.date = DateUtil.formatDate(tomorrow);
-      } else if (dateMatch[0].toLowerCase().startsWith('next')) {
-        const dayOfWeek = dateMatch[0].toLowerCase().replace('next ', '');
-        const targetDay = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'].indexOf(dayOfWeek);
-        if (targetDay >= 0) {
-          const today = new Date();
-          const daysUntil = (targetDay + 7 - today.getDay()) % 7 || 7;
-          const nextDate = new Date();
-          nextDate.setDate(today.getDate() + daysUntil);
-          result.date = DateUtil.formatDate(nextDate);
-        }
-      } else {
-        result.date = dateMatch[0];
+        return { date: DateUtil.formatDate(tomorrow) };
       }
+      return { date: dateMatch[0] };
     }
+    return null;
+  }
 
+  private extractTime(userText: string): { time?: string } | null {
+    const timeMatch = userText.match(/\b(\d{1,2}:\d{2}\s*(?:am|pm)?)\b/i);
     if (timeMatch) {
-      let time = timeMatch[0];
-      if (!time.toLowerCase().includes('am') && !time.toLowerCase().includes('pm')) {
-        const hours = parseInt(time.split(':')[0], 10);
-        time = `${hours % 12 || 12}:${time.split(':')[1]} ${hours >= 12 ? 'PM' : 'AM'}`;
-      }
-      result.time = time;
+      return { time: this.normalizeTime(timeMatch[0]) };
     }
+    return null;
+  }
 
-    return Object.keys(result).length > 0 ? result : null;
+  private isButtonReply(text: string): boolean {
+    return text.includes('✅') || text.includes('❌') || text.includes('🐕') || 
+           text.includes('🐱') || text.includes('♂') || text.includes('♀') ||
+           text.includes('start_') || text.includes('species_') || 
+           text.includes('gender_') || text.includes('confirm_');
+  }
+
+  private isConfirmationPositive(text: string): boolean {
+    return /\b(yes|yeah|yep|sure|ok|okay|confirm|book|proceed)\b/i.test(text);
+  }
+
+  private isConfirmationNegative(text: string): boolean {
+    return /\b(no|nope|cancel|stop|abort|decline)\b/i.test(text);
+  }
+
+  private sanitizePetName(name: string): string {
+    return name.replace(/[^a-zA-Z\s]/g, '').trim().substring(0, 30);
+  }
+
+  private isValidPetName(name: string): boolean {
+    if (!name || name.length < 2 || name.length > 30) return false;
+    const invalidTerms = ['dog', 'cat', 'male', 'female', 'yes', 'no', 'ok'];
+    return !invalidTerms.includes(name.toLowerCase()) && /^[a-zA-Z\s]+$/.test(name);
   }
 
   private normalizeTime(time: string): string {
-    try {
-      const [timePart, period] = time.split(' ');
-      let [hours, minutes] = timePart.split(':').map(Number);
-      if (period?.toLowerCase() === 'pm' && hours !== 12) hours += 12;
-      if (period?.toLowerCase() === 'am' && hours === 12) hours = 0;
-      return `${hours.toString().padStart(2, '0')}:${minutes.toString().padStart(2, '0')}`;
-    } catch {
-      return time;
-    }
-  }
-
-  private isConfirmationPositive(lowerText: string): boolean {
-    return /\b(confirm_yes|yes|confirm|book|proceed|ok|okay|sure|absolutely|definitely)\b/i.test(lowerText);
-  }
-
-  private isConfirmationNegative(lowerText: string): boolean {
-    return /\b(confirm_no|no|cancel|stop|abort|decline|reject)\b/i.test(lowerText);
-  }
-
-  private validateBookingDetails(session: any): {
-    isValid: boolean;
-    missingFields: string[];
-    nextStep: BookingStep;
-  } {
-    const missingFields: string[] = [];
-    let nextStep: BookingStep = 'petName';
-
-    if (!session?.petName) {
-      missingFields.push('pet name');
-      nextStep = 'petName';
-    } else if (!session?.species) {
-      missingFields.push('pet species (dog/cat)');
-      nextStep = 'species';
-    } else if (!session?.gender) {
-      missingFields.push('pet gender');
-      nextStep = 'gender';
-    } else if (!session?.service) {
-      missingFields.push('service type');
-      nextStep = 'service';
-    } else if (!session?.date) {
-      missingFields.push('appointment date');
-      nextStep = 'date';
-    } else if (!session?.time) {
-      missingFields.push('appointment time');
-      nextStep = 'time';
-    }
-
-    return {
-      isValid: missingFields.length === 0,
-      missingFields,
-      nextStep,
-    };
+    return time.toUpperCase();
   }
 
   private formatDateForUserDisplay(dateStr: string): string {
@@ -768,12 +1152,16 @@ Emergency: +971 50 853 6277 | Clinic: +971 4 388 7688`,
       .map((slot) => {
         const d = new Date(slot.date);
         const dayName = d.toLocaleDateString('en-US', { weekday: 'long' });
-        const formattedDate = this.formatDateForDisplay(d);
+        const formattedDate = d.toLocaleDateString('en-US', {
+          month: 'short',
+          day: 'numeric',
+          year: 'numeric',
+        });
 
         const rows = slot.consultantSlots
           .filter((cs) => cs.times.length > 0)
           .flatMap((cs) =>
-            cs.times.map((time, index) => ({
+            cs.times.map((time) => ({
               id: `slot_${slot.date}_${time}_${cs.consultantId}`,
               title: `${this.formatTimeForUserDisplay(time)} with ${cs.consultant}`,
               description: `Book with ${cs.consultant} on ${formattedDate}`,
@@ -794,35 +1182,16 @@ Emergency: +971 50 853 6277 | Clinic: +971 4 388 7688`,
     return { headerText, bodyText, footerText, buttonText, sections, interactiveType };
   }
 
-  private formatDateForDisplay(date: Date): string {
-    return date.toLocaleDateString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric',
-    });
-  }
-
-  private async getFallbackDateList(session: any): Promise<AiDecision['interactiveList'] | null> {
+  private async getFallbackDateList(session: BookingSession): Promise<AiDecision['interactiveList'] | null> {
     const slots = await this.slotService.getNextDaysSlots(5);
     const availableSlots = slots.filter((slot) => slot.consultantSlots.some((cs) => cs.times.length > 0));
     if (availableSlots.length === 0) return null;
     return this.createInteractiveSlotsList(availableSlots, session?.petName || null);
   }
 
-  private determineNextStep(session: any): BookingStep {
-    if (!session.petName) return 'petName';
-    if (!session.species) return 'species';
-    if (!session.gender) return 'gender';
-    if (!session.service) return 'service';
-    if (!session.date) return 'date';
-    if (!session.time) return 'time';
-    if (!session.bookingComplete) return 'confirm';
-    return 'confirm';
-  }
-
-  private fallbackResponse(reason: string): AiDecision {
+  private createErrorResponse(reason: string): AiDecision {
     return {
-      answer: "Sorry, I'm unable to process your request. A human will follow up soon.",
+      answer: "I'm having trouble processing your request. Please call us at +971 4 388 7688 for assistance.",
       confidence: 0,
       reason,
       mode: 'assistant',

@@ -185,7 +185,123 @@ Output JSON only:
       return { action: 'human', decision };
     }
   }
+async extractPetName(userText: string): Promise<{ petName: string | null; confidence: number }> {
+    const sys = `
+    You are a pet name extractor for The Ark Animal Clinic.
+    
+    Extract the pet name from the user message. Rules:
+    - Return ONLY the pet name if present, otherwise null
+    - Ignore species names (dog, cat, puppy, kitten)
+    - Ignore gender terms (male, female, boy, girl)
+    - Ignore service names (wellness, vaccination, etc.)
+    - Ignore common words like "my", "pet", "appointment", "book"
+    - Pet names are usually 1-3 words, often capitalized
+    - If no clear pet name, return null
+    
+    Examples:
+    "My dog's name is Max" → "Max"
+    "I have a cat named Luna" → "Luna"
+    "Book for Buddy" → "Buddy"
+    "dog" → null (species, not name)
+    "male" → null (gender)
+    "vaccination" → null (service)
+    
+    Output JSON only:
+    { "petName": "<name or null>", "confidence": <0..1> }
+    `;
 
+    const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
+      { role: 'system', content: sys },
+      { role: 'user', content: userText },
+    ];
+
+    try {
+      const resp = await this.client.chat.completions.create({
+        model: 'gpt-4o',
+        messages,
+        temperature: 0.1,
+        max_tokens: 64,
+      });
+
+      const raw = resp.choices?.[0]?.message?.content?.trim() ?? '{}';
+      const parsed = this.parseAiResponse(raw);
+      
+      return {
+        petName: parsed.petName && parsed.petName !== 'null' ? String(parsed.petName) : null,
+        confidence: Number.isFinite(parsed.confidence) ? Number(parsed.confidence) : 0,
+      };
+    } catch (err) {
+      this.logger.error('OpenAI pet name extraction error', err);
+      return { petName: null, confidence: 0 };
+    }
+  }
+
+  async classifyInputType(userText: string, currentStep?: string): Promise<{
+  type: 'pet_name' | 'species' | 'gender' | 'service' | 'date_time' | 'confirmation' | 'general';
+  confidence: number;
+  extractedValue?: string;
+}> {
+  const sys = `
+  Classify the user input type for The Ark Animal Clinic booking system.
+  
+  Current step: ${currentStep || 'not specified'}
+  
+  Input types:
+  - pet_name: Contains a pet name (e.g., "Max", "Luna", "Buddy", "Jimmy")
+  - species: Mentions dog or cat species (e.g., "dog", "cat", "puppy", "kitten")
+  - gender: Mentions gender (e.g., "male", "female", "boy", "girl")
+  - service: Mentions services (e.g., "wellness", "vaccination", "grooming")
+  - date_time: Mentions dates/times (e.g., "tomorrow", "next week", "2 PM")
+  - confirmation: Yes/no responses (e.g., "yes", "no", "confirm", "cancel")
+  - general: Anything else
+  
+  For button replies:
+  - "🐕 Dog" → type: species, extractedValue: "dog"
+  - "♂ Male" → type: gender, extractedValue: "male" 
+  - "✅ Yes" → type: confirmation, extractedValue: "yes"
+  
+  Output JSON only:
+  {
+    "type": "<input_type>",
+    "confidence": <0..1>,
+    "extractedValue": "<relevant_value_if_any>"
+  }
+  `;
+
+  const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
+    { role: 'system', content: sys },
+    { role: 'user', content: userText },
+  ];
+
+  try {
+    const resp = await this.client.chat.completions.create({
+      model: 'gpt-4o',
+      messages,
+      temperature: 0.1,
+      max_tokens: 128,
+    });
+
+    const raw = resp.choices?.[0]?.message?.content?.trim() ?? '{}';
+    
+    // FIX: Use proper JSON parsing for this specific response format
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      const match = raw.match(/\{[\s\S]*\}/);
+      parsed = match ? JSON.parse(match[0]) : { type: 'general', confidence: 0 };
+    }
+
+    return {
+      type: parsed.type || 'general',
+      confidence: Number.isFinite(parsed.confidence) ? Number(parsed.confidence) : 0,
+      extractedValue: parsed.extractedValue,
+    };
+  } catch (err) {
+    this.logger.error('OpenAI input classification error', err);
+    return { type: 'general', confidence: 0 };
+  }
+}
   private parseAiResponse(raw: string): any {
     let parsed;
     try {
