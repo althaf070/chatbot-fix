@@ -1,0 +1,569 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id        String     @id @default(cuid()) @map("id")
+  email     String     @unique @map("email")
+  name      String     @map("name")
+  password  String?
+  role      UserRole   @default(USER)
+  deletedAt DateTime?  @map("deleted_at")
+  campaigns Campaign[]
+  createdAt DateTime   @default(now()) @map("created_at")
+  updatedAt DateTime   @updatedAt @map("updated_at")
+  Message   Message[]
+  Campaign  Campaign[] @relation(name: "campaign_sender")
+  FollowUp  FollowUp[] @relation("FollowUpAssignee")
+  Task      Task[]     @relation("TaskAssignee")
+  Note      Note[]
+
+  @@map("users")
+}
+
+model Contact {
+  id                 String              @id @default(cuid()) @map("id")
+  name               String?             @map("name")
+  email              String?             @map("email")
+  phoneNumber        String              @unique @map("phone_number")
+  isLead             Boolean             @default(false) @map("is_lead")
+  conversations      Conversation[]
+  campaignRecipients CampaignRecipient[]
+
+  createdAt     DateTime       @default(now()) @map("created_at")
+  updatedAt     DateTime       @updatedAt @map("updated_at")
+  ContactLabels ContactLabel[]
+
+  lastBookingDetailsJson Json?            @map("last_booking_details")
+  lastBookingSummary     String?          @map("last_booking_summary")
+  bookingDetailsJson     Json?            @map("booking_details_json")
+  Message                Message[]
+  Task                   Task[]           @relation("TaskContact")
+  Lead                   Lead[]
+  bookingSessions        BookingSession[]
+
+  @@map("contacts")
+}
+
+model BookingSession {
+  id              String      @id @default(cuid())
+  contactId       String
+  conversationId  String?
+  step            BookingStep @default(petName)
+  petName         String?
+  species         PetSpecies?
+  gender          PetGender?
+  service         String?
+  date            String?
+  time            String?
+  consultant      String?
+  consultantId    String?
+  note            String?
+  bookingComplete Boolean     @default(false)
+  askedQuestions  String[]    @default([]) // Array of asked step keys
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+  expiresAt       DateTime? // For TTL, e.g., now() + 24h
+
+  contact      Contact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId])
+  @@map("booking_sessions")
+}
+
+model ContactImport {
+  id                String              @id @default(uuid())
+  campaignId        String              @map("campaign_id")
+  totalRows         Int                 @map("total_rows")
+  successCount      Int                 @default(0) @map("success_count")
+  skippedCount      Int                 @default(0) @map("skipped_count")
+  failedCount       Int                 @default(0) @map("failed_count")
+  status            ContactImportStatus @default(PENDING)
+  newContactIds     Json                @default("[]") @map("now_contacts_ids")
+  skippedContactIds Json?               @default("[]") @map("skipped_contact_ids")
+  errors            Json?               @map("errors")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("contact_import")
+}
+
+model Label {
+  id            String         @id @default(cuid())
+  name          String         @unique
+  contactLabels ContactLabel[] // relation field for contacts
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("labels")
+}
+
+model ContactLabel {
+  id        String @id @default(cuid())
+  contactId String @map("contact_id")
+  labelId   String @map("label_id")
+
+  contact Contact @relation(fields: [contactId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+  label   Label   @relation(fields: [labelId], references: [id], onDelete: Cascade, onUpdate: Cascade)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([contactId, labelId])
+  @@map("contact_labels")
+}
+
+model Template {
+  id            String          @id @default(cuid())
+  name          String          @unique
+  category      String
+  language_code String
+  body          String
+  header_type   HeaderTypeEnum? @default(TEXT)
+  header_text   String?
+  footer        String?
+  buttons       Json? // Button definitions (stored as JSON)
+  status        String          @default("pending") // pending, approved, rejected
+  meta_id       String? // Meta template ID
+  created_at    DateTime        @default(now())
+  updated_at    DateTime        @updatedAt
+  media_id      String?         @unique
+  bodyExample   String?         @map("body_example")
+  headerExample String?         @map("header_example")
+  media         TemplateMedia?  @relation(fields: [media_id], references: [id], onDelete: Cascade)
+
+  @@index([name])
+  @@map("templates")
+}
+
+model TemplateMedia {
+  id            String    @id @default(cuid())
+  template_name String
+  file_name     String
+  mime_type     String
+  size          Int
+  file_url      String
+  media_handle  String
+  created_at    DateTime  @default(now())
+  updated_at    DateTime  @updatedAt
+  template      Template?
+
+  @@map("template_media")
+}
+
+model Conversation {
+  id              String           @id @default(cuid()) @map("id")
+  contactId       String           @map("contact_id")
+  contact         Contact          @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  isArchived      Boolean          @default(false) @map("is_archived")
+  lastMessageType MessageType?     @map("last_message_type")
+  lastMessage     String?          @map("last_message")
+  lastMessageId   String?          @map("last_message_id")
+  unreadCount     Int              @default(0) @map("unread_count")
+  messages        Message[]
+  bookingSessions BookingSession[]
+
+  // Relation for last message (optional since lastMessageId can be null)
+  lastMessageRef Message? @relation("LastMessageRelation", fields: [lastMessageId], references: [id], onDelete: NoAction)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([contactId])
+  @@map("conversations")
+}
+
+model Message {
+  id             String           @id @default(cuid()) @map("id")
+  conversationId String           @map("conversation_id")
+  content        String           @map("content")
+  status         MessageStatus    @default(PENDING) @map("status")
+  direction      MessageDirection @map("direction")
+  sentAt         DateTime?        @map("sent_at")
+  senderId       String?          @map("sender_id")
+  receiverId     String?          @map("receiver_id") // Fixed spelling
+  messageType    MessageType?     @map("message_type")
+  externalId     String?
+  sender         User?            @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  receiver       Contact?         @relation(fields: [receiverId], references: [id], onDelete: Cascade) // Fixed spelling
+  conversation   Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  readAt         DateTime?        @map("read_at")
+  deliveredAt    DateTime?        @map("delivered_at") // Fixed spelling
+  createdAt      DateTime         @default(now()) @map("created_at")
+  updatedAt      DateTime         @updatedAt @map("updated_at")
+  campaignId     String?
+  campaign       Campaign?        @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  // Tasks relation (if needed)
+  tasks        Task[]
+  Conversation Conversation[] @relation("LastMessageRelation")
+
+  @@index([status])
+  @@index([direction])
+  @@map("messages")
+}
+
+// model MessageReplies {
+//  id             String           @id @default(cuid()) @map("id")
+
+// }
+
+model Campaign {
+  id           String              @id @default(cuid()) @map("id")
+  name         String              @map("name")
+  description  String?             @map("description")
+  templateName String?             @map("template_name")
+  senderId     String?             @map("sender_id")
+  createdById  String              @map("created_by_id")
+  startedAt    DateTime?           @map("started_at")
+  endedAt      DateTime?           @map("ended_at")
+  totalMinutes Int?
+  createdBy    User                @relation(fields: [createdById], references: [id], onDelete: Cascade)
+  sender       User?               @relation(fields: [senderId], references: [id], onDelete: Cascade, name: "campaign_sender")
+  recipients   CampaignRecipient[]
+
+  scheduledAt DateTime?      @map("scheduled_at")
+  status      CampaignStatus @default(DRAFT) @map("status")
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  Message   Message[]
+  Task      Task[]
+
+  @@index([scheduledAt])
+  @@map("campaigns")
+}
+
+model CampaignRecipient {
+  id         String @id @default(cuid()) @map("id")
+  campaignId String @map("campaign_id")
+  contactId  String @map("contact_id")
+
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  contact  Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  status      CampaignRecipientStatus @default(READY_TO_SEND) @map("status")
+  skipReason  String?                 @map("skip_reason")
+  deliveredAt DateTime?               @map("delivered_at")
+  viewedAt    DateTime?               @map("viewed_at")
+  retryCount  Int                     @default(0) @map("retry_count")
+  metadata    Json?                   @map("metadata")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([campaignId, contactId])
+  @@index([status])
+  @@index([deliveredAt])
+  @@map("campaign_recipients")
+}
+
+model Task {
+  id          String       @id @default(cuid()) @map("id")
+  title       String       @map("title")
+  description String?      @map("description")
+  status      TaskStatus   @default(PENDING) @map("status")
+  priority    TaskPriority @default(MEDIUM) @map("priority")
+  dueDate     DateTime?    @map("due_date")
+  completedAt DateTime?    @map("completed_at")
+
+  // Relations
+  assigneeId String? @map("assignee_id")
+  assignee   User?   @relation("TaskAssignee", fields: [assigneeId], references: [id], onDelete: Cascade)
+
+  contactId String?  @map("contact_id")
+  contact   Contact? @relation("TaskContact", fields: [contactId], references: [id], onDelete: Cascade)
+
+  messageId String?  @unique @map("message_id")
+  message   Message? @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  campaignId String?   @map("campaign_id")
+  campaign   Campaign? @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  notes Note[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([status])
+  @@index([dueDate])
+  @@index([assigneeId])
+  @@map("tasks")
+}
+
+model Lead {
+  id          String     @id @default(cuid()) @map("id")
+  name        String
+  email       String?
+  phoneNumber String     @unique @map("phone_number")
+  status      LeadStatus
+  description String?
+  archeivedAt DateTime?  @map("archeived_at")
+  deletedAt   DateTime?  @map("deleted_at")
+  contactId   String?
+  contact     Contact?   @relation(fields: [contactId], references: [id])
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  FollowUp FollowUp[]
+
+  Note Note[]
+
+  @@map("leads")
+}
+
+model FollowUp {
+  id          String         @id @default(cuid()) @map("id")
+  title       String         @map("title")
+  description String?        @map("description")
+  status      FollowUpStatus @default(PENDING) @map("status")
+  dueDate     DateTime?      @map("due_date")
+  completedAt DateTime?      @map("completed_at")
+  type        FollowUpType   @default(GENERAL) @map("type")
+
+  assigneeId String?  @map("assignee_id")
+  assignee   User?    @relation("FollowUpAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  leadId     String   @map("lead_id")
+  lead       Lead     @relation(fields: [leadId], references: [id])
+  createdAt  DateTime @default(now()) @map("created_at")
+  updatedAt  DateTime @updatedAt @map("updated_at")
+
+  @@index([dueDate])
+  @@index([status])
+  @@map("follow_ups")
+}
+
+model Note {
+  id        String  @id @default(cuid()) @map("id")
+  content   String  @map("content")
+  isPrivate Boolean @default(false) @map("is_private")
+
+  authorId String @map("author_id")
+  author   User   @relation(fields: [authorId], references: [id], onDelete: Cascade)
+
+  leadId String? @map("lead_id")
+  lead   Lead?   @relation(fields: [leadId], references: [id])
+
+  taskId String? @map("task_id")
+  task   Task?   @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@index([taskId])
+  @@map("notes")
+}
+
+model Config {
+  id          String        @id @default("singleton") @map("id") // Fixed ID
+  isActive    Boolean       @default(true) @map("is_active")
+  defaultMode ReplyMode     @default(AUTO_REPLY) @map("default_mode")
+  aiEnabled   Boolean       @default(false) @map("ai_enabled")
+  timezone    String        @default("Asia/Dubai") @map("timezone") // GST for Dubai clinic
+  createdAt   DateTime      @default(now()) @map("created_at")
+  updatedAt   DateTime      @updatedAt @map("updated_at")
+  WorkingHour WorkingHour[]
+  Holiday     Holiday[]
+
+  @@unique([id])
+  @@map("config")
+}
+
+model WorkingHour {
+  id        String  @id @default(cuid()) @map("id")
+  configId  String  @map("config_id")
+  dayOfWeek Int     @map("day_of_week") // 0=Sunday ... 6=Saturday
+  startTime String  @map("start_time") // HH:mm format
+  endTime   String  @map("end_time") // HH:mm format
+  isActive  Boolean @default(true) @map("is_active")
+
+  config Config @relation(fields: [configId], references: [id])
+
+  @@index([configId, dayOfWeek])
+  @@map("working_hours")
+}
+
+model Holiday {
+  id          String   @id @default(cuid()) @map("id")
+  configId    String   @map("config_id")
+  holidayDate DateTime @map("holiday_date") // Only date is considered
+  isRecurring Boolean  @default(false) @map("is_recurring")
+  name        String   @map("name")
+  isActive    Boolean  @default(true) @map("is_active")
+
+  config Config @relation(fields: [configId], references: [id])
+
+  @@index([configId, holidayDate])
+  @@map("holidays")
+}
+
+model Exception {
+  id        String             @id @default(cuid()) @map("id")
+  date      DateTime           @map("date") // Date only (time ignored if startTime/endTime null) in Config.timezone
+  startTime String?            @map("start_time") // HH:mm in Config.timezone, null = full day
+  endTime   String?            @map("end_time") // HH:mm in Config.timezone, null = full day
+  mode      ExceptionReplyMode @map("mode")
+
+  @@unique([date]) // Prevent duplicate exceptions for same date
+  @@index([date])
+  @@map("exceptions")
+}
+
+model ApiToken {
+  id          String    @id @default(cuid()) @map("id")
+  token       String    @unique @map("token")
+  name        String    @unique @map("name")
+  description String?   @map("description")
+  isActive    Boolean   @default(true) @map("is_active")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  expiresAt   DateTime? @map("expires_at")
+
+  @@map("api_tokens")
+}
+
+enum ReplyMode {
+  AUTO_REPLY   @map("AUTO_REPLY")
+  NO_REPLY     @map("NO_REPLY")
+  ALWAYS_REPLY @map("ALWAYS_REPLY")
+}
+
+enum ExceptionReplyMode {
+  FORCE_REPLY    @map("FORCE_REPLY")
+  FORCE_NO_REPLY @map("FORCE_NO_REPLY")
+}
+
+enum TaskStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum LeadStatus {
+  NEW
+  CONTACTED // Initial WhatsApp/chat message sent or received
+  IN_CONVERSATION // Lead is actively chatting/responding
+  INTERESTED // Lead has shown some interest
+  FOLLOW_UP // Lead requires further nurturing
+  CONVERTED // Lead successfully converted into a customer
+  LOST
+  ARCHIVED
+}
+
+enum TaskPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum FollowUpStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum FollowUpType {
+  GENERAL
+  CALL
+  MEETING
+  EMAIL
+  MESSAGE
+  REMINDER
+}
+
+enum MessageStatus {
+  PENDING
+  SENT
+  DELIVERED
+  FAILED
+  READ
+}
+
+enum UserRole {
+  ADMIN
+  USER
+}
+
+enum MessageType {
+  TEXT
+  AUDIO
+  VIDEO
+  IMAGE
+  DOCUMENT
+  TEMPLATE
+  INTERACTIVE
+}
+
+enum HeaderTypeEnum {
+  TEXT
+  IMAGE
+  VIDEO
+  DOCUMENT
+  NONE
+}
+
+enum MessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum CampaignStatus {
+  DRAFT
+  READY_TO_SEND
+  SCHEDULED
+  SENDING
+  PAUSED
+  PARTIALLY_COMPLETED
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum CampaignRecipientStatus {
+  READY_TO_SEND
+  SKIPPED
+  DELIVERED
+  FAILED
+  VIEWED
+  RETRYING
+}
+
+enum ContactImportStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  PARTIAL_SUCCESS
+  FAILED
+}
+
+enum BookingStep {
+  start
+  petName
+  species
+  gender
+  service
+  date
+  time
+  confirm
+}
+
+enum PetSpecies {
+  DOG
+  CAT
+}
+
+enum PetGender {
+  MALE
+  FEMALE
+}
