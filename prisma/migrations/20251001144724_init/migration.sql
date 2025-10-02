@@ -44,13 +44,13 @@ CREATE TYPE "CampaignRecipientStatus" AS ENUM ('READY_TO_SEND', 'SKIPPED', 'DELI
 CREATE TYPE "ContactImportStatus" AS ENUM ('PENDING', 'PROCESSING', 'COMPLETED', 'PARTIAL_SUCCESS', 'FAILED');
 
 -- CreateEnum
-CREATE TYPE "BookingStep" AS ENUM ('START', 'PET_NAME', 'SPECIES', 'GENDER', 'SERVICE', 'DATE', 'TIME', 'CONFIRM', 'RESCHEDULE', 'CHANGE', 'CANCEL', 'NEW_BOOKING_CHOICE');
+CREATE TYPE "BookingStep" AS ENUM ('start', 'petName', 'species', 'gender', 'service', 'date', 'time', 'confirm');
 
 -- CreateEnum
-CREATE TYPE "PetSpecies" AS ENUM ('DOG', 'CAT');
+CREATE TYPE "PetSpecies" AS ENUM ('DOG', 'CAT', 'RABBIT', 'BIRD', 'OTHER');
 
 -- CreateEnum
-CREATE TYPE "PetGender" AS ENUM ('MALE', 'FEMALE');
+CREATE TYPE "PetGender" AS ENUM ('MALE', 'FEMALE', 'OTHER');
 
 -- CreateTable
 CREATE TABLE "users" (
@@ -87,7 +87,7 @@ CREATE TABLE "booking_sessions" (
     "id" TEXT NOT NULL,
     "contactId" TEXT NOT NULL,
     "conversationId" TEXT,
-    "step" "BookingStep" NOT NULL DEFAULT 'PET_NAME',
+    "step" "BookingStep" NOT NULL DEFAULT 'petName',
     "petName" TEXT,
     "species" "PetSpecies",
     "gender" "PetGender",
@@ -102,6 +102,9 @@ CREATE TABLE "booking_sessions" (
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
     "expiresAt" TIMESTAMP(3),
+    "slot" TEXT,
+    "appointmentId" TEXT,
+    "status" TEXT,
 
     CONSTRAINT "booking_sessions_pkey" PRIMARY KEY ("id")
 );
@@ -161,6 +164,8 @@ CREATE TABLE "templates" (
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updated_at" TIMESTAMP(3) NOT NULL,
     "media_id" TEXT,
+    "body_example" TEXT,
+    "header_example" TEXT,
 
     CONSTRAINT "templates_pkey" PRIMARY KEY ("id")
 );
@@ -322,8 +327,8 @@ CREATE TABLE "notes" (
 -- CreateTable
 CREATE TABLE "config" (
     "id" TEXT NOT NULL DEFAULT 'singleton',
-    "default_mode" "ReplyMode" NOT NULL DEFAULT 'AUTO_REPLY',
     "is_active" BOOLEAN NOT NULL DEFAULT true,
+    "default_mode" "ReplyMode" NOT NULL DEFAULT 'AUTO_REPLY',
     "ai_enabled" BOOLEAN NOT NULL DEFAULT false,
     "timezone" TEXT NOT NULL DEFAULT 'Asia/Dubai',
     "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,

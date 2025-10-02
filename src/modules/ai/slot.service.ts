@@ -99,7 +99,14 @@ export class SlotService {
     const consultantSlots = response.data.map((consultant) => {
       const times = consultant.consultant_slots
         .filter((s) => s.isActive)
-        .map((s) => s.start_time)
+        .map((s) => {
+          // Ensure the time is in HH:MM format
+          if (s.start_time.includes(':') && s.start_time.split(':').length >= 2) {
+            const [hours, minutes] = s.start_time.split(':');
+            return `${hours}:${minutes}`;
+          }
+          return s.start_time;
+        })
         .sort();
       return {
         consultant: consultant.name,

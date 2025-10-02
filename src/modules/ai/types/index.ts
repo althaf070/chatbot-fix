@@ -24,6 +24,9 @@ export interface AiDecision {
     createdAt?: Date;
     updatedAt?: Date;
     expiresAt?: Date | null;
+    slot?: string | null;
+    appointmentId?: string | null;
+    status?: string | null;
   } | null;
   interactiveList?: {
     headerText?: string;
@@ -69,10 +72,14 @@ export type BookingStep =
 export enum PetSpecies {
   DOG = 'dog',
   CAT = 'cat',
+  RABBIT = 'rabbit',
+  BIRD = 'bird',
+  OTHER = 'other',
 }
 
 export enum PetGender {
   MALE = 'male',
   FEMALE = 'female',
+  OTHER = 'other',
 }
 

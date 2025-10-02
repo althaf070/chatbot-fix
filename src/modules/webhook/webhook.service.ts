@@ -596,11 +596,14 @@ export class WebhookService {
         return `[Button] ${message.button?.text || 'Button response'}`;
       case 'interactive':
         if (message.interactive?.button_reply) {
+          // Return the button ID if available, otherwise the title
+          const buttonId = message.interactive.button_reply.id;
           const buttonText = message.interactive.button_reply.title;
           this.logger.log(
-            `Interactive button reply processed: "${buttonText}"`
+            `Interactive button reply processed: ID="${buttonId}", Title="${buttonText}"`
           );
-          return buttonText;
+          // Return the ID if available, otherwise the title
+          return buttonId || buttonText;
         }
         if (message.interactive?.list_reply) {
           // Extract user selection from interactive list and return both ID and title
@@ -1232,22 +1235,44 @@ export class WebhookService {
 
       // Create Omnisell lead
       const note = bookingSummary;
-      const res = await this.createOmnisellLead(
+      const leadRes = await this.createOmnisellLead(
         contact?.name || 'WhatsApp User',
         contact?.phoneNumber || '',
         note
       );
 
-      await this.handleCreateBooking(
+      const bookingRes = await this.handleCreateBooking(
         contact?.name || 'WhatsApp User',
         b.petName,
         contact?.phoneNumber || '',
         note,
         b.date,
         b.time,
-        res.data.id || res.id,
+        leadRes.data.id || leadRes.id,
         b.gender
       );
+
+      // Save the appointment ID to the booking session if we have a session ID
+      if (b.id) {
+        try {
+          await this.prisma.bookingSession.update({
+            where: { id: b.id },
+            data: {
+              appointmentId: bookingRes.id || bookingRes.appointmentId,
+              status: 'confirmed'
+            }
+          });
+          this.logger.debug('Updated booking session with appointment ID', {
+            sessionId: b.id,
+            appointmentId: bookingRes.id || bookingRes.appointmentId
+          });
+        } catch (error) {
+          this.logger.error('Failed to update booking session with appointment ID', {
+            error: error.message,
+            sessionId: b.id
+          });
+        }
+      }
     } catch (e: any) {
       this.logger.error(
         'Failed to process booking completion or create Omnisell lead:',

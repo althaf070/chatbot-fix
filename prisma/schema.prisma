@@ -70,6 +70,11 @@ model BookingSession {
   updatedAt       DateTime    @updatedAt
   expiresAt       DateTime? // For TTL, e.g., now() + 24h
 
+  // Additional fields to match requirements
+  slot         String? // Slot selected by user
+  appointmentId String? // ID from external appointment API
+  status       String? // Status of the booking session
+
   contact      Contact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
   conversation Conversation? @relation(fields: [conversationId], references: [id], onDelete: Cascade)
 
@@ -561,9 +566,13 @@ enum BookingStep {
 enum PetSpecies {
   DOG
   CAT
+  RABBIT
+  BIRD
+  OTHER
 }
 
 enum PetGender {
   MALE
   FEMALE
+  OTHER
 }

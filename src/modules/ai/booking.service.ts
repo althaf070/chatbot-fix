@@ -6,26 +6,6 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { AiService } from './ai.service';
 
 
-// Define the booking context
-interface BookingContext {
-  sessionId?: string;
-  contactId: string;
-  conversationId: string;
-  petName?: string;
-  species?: PetSpecies;
-  gender?: PetGender;
-  service?: string;
-  date?: string;
-  time?: string;
-  consultant?: string;
-  consultantId?: string;
-  note?: string;
-  bookingComplete: boolean;
-  askedQuestions: any[];
-  expiresAt: Date;
-  lastUserInput?: string;
-  error?: string;
-}
 
 // Define booking events
 type BookingEvent =
@@ -66,6 +46,9 @@ interface BookingSession {
   stateValue?: string;
   stateContext?: any;
   lastUserInput?: string; // Add this missing property
+  slot?: string | null; // Add slot property
+  appointmentId?: string | null; // Add appointmentId property
+  status?: string | null; // Add status property
 }
 
 @Injectable()
@@ -75,7 +58,7 @@ export class BookingService {
 
   // Map between our state machine states and booking steps
   private readonly stateToStepMap: Record<string, BookingStep> = {
-    'confirmingBooking': 'start',
+    'confirmingBooking': 'petName',
     'collectingPetName': 'petName',
     'collectingSpecies': 'species',
     'collectingGender': 'gender',
@@ -85,7 +68,7 @@ export class BookingService {
     'confirmingDetails': 'confirm',
     'completed': 'confirm',
     'cancelled': 'confirm',
-    'interrupted': 'start',
+    'interrupted': 'petName',
   };
 
   constructor(
@@ -169,25 +152,58 @@ export class BookingService {
     const updatedSession = { ...session };
     updatedSession.lastUserInput = userText;
 
-    this.logger.debug(`🔄 Processing input in state: ${session.stateValue || 'start'}`, { userText });
+    // Determine the current state based on the step and existing data
+    let currentState = 'idle';
+    if (!session.stateValue) {
+      // Map step to appropriate initial state
+      switch (session.step) {
+        case 'petName':
+          currentState = session.petName ? 'collectingSpecies' : 'collectingPetName';
+          break;
+        case 'species':
+          currentState = session.species ? 'collectingGender' : 'collectingSpecies';
+          break;
+        case 'gender':
+          currentState = session.gender ? 'collectingService' : 'collectingGender';
+          break;
+        case 'service':
+          currentState = session.service ? 'collectingDate' : 'collectingService';
+          break;
+        case 'date':
+          currentState = session.date ? 'collectingTime' : 'collectingDate';
+          break;
+        case 'time':
+          currentState = session.time ? 'confirmingDetails' : 'collectingTime';
+          break;
+        case 'confirm':
+          currentState = 'confirmingDetails';
+          break;
+        default:
+          currentState = 'idle';
+      }
+    } else {
+      currentState = session.stateValue;
+    }
+
+    this.logger.debug(`🔄 Processing input in state: ${currentState}`, { userText });
 
     try {
       // Determine the appropriate event based on user input and current state
-      const event = await this.determineEventFromStateValue(session.stateValue || 'idle', userText, session);
+      const event = await this.determineEventFromStateValue(currentState, userText, session);
       
       if (event) {
         // Manually handle state transitions since xstate v5 has complex API
-        const newState = this.getNextState(session.stateValue || 'idle', event);
+        const newState = this.getNextState(currentState, event);
         
         // Update session with new state
         updatedSession.stateValue = newState;
-        updatedSession.step = this.stateToStepMap[newState] || 'start';
+        updatedSession.step = this.stateToStepMap[newState] || 'petName';
         
         // Apply event-specific updates to session
         await this.applyEventToSession(updatedSession, event, userText);
         
         this.logger.debug(`🔄 State transition`, {
-          from: session.stateValue,
+          from: currentState,
           to: newState,
           event: event.type
         });
@@ -200,7 +216,7 @@ export class BookingService {
     } catch (error) {
       this.logger.error('❌ State processing error', { error: error.message });
       updatedSession.stateValue = 'errored';
-      updatedSession.step = 'start';
+      updatedSession.step = 'petName';
     }
 
     return updatedSession;
@@ -350,6 +366,63 @@ export class BookingService {
     // Check if this is a booking intent
     const intent = await this.aiService.detectIntent(userText);
     
+    // If we already have some booking information, continue the flow instead of restarting
+    if (session.petName || session.species || session.gender || session.service || session.date || session.time) {
+      // Try to extract any new information from the user input
+      const petName = await this.extractPetName(userText);
+      if (petName && !session.petName) {
+        this.logger.debug(`🎯 Direct pet name provided in start state: ${petName}`);
+        return { type: 'PROVIDE_PET_NAME', petName };
+      }
+      
+      const species = this.extractSpecies(userText);
+      if (species && !session.species) {
+        return { type: 'PROVIDE_SPECIES', species };
+      }
+      
+      const gender = this.extractGender(userText);
+      if (gender && !session.gender) {
+        return { type: 'PROVIDE_GENDER', gender };
+      }
+      
+      const service = this.extractService(userText);
+      if (service && !session.service) {
+        return { type: 'PROVIDE_SERVICE', service };
+      }
+      
+      // If we have a booking intent and some information, just continue
+      if (intent.intent === 'start_booking') {
+        // If we don't have pet name yet, ask for it
+        if (!session.petName) {
+          return { type: 'START_BOOKING' };
+        }
+        // If we have pet name but not species, continue to species
+        else if (!session.species) {
+          return { type: 'PROVIDE_PET_NAME', petName: session.petName || '' };
+        }
+        // If we have species but not gender, continue to gender
+        else if (!session.gender) {
+          return { type: 'PROVIDE_SPECIES', species: session.species || PetSpecies.DOG };
+        }
+        // If we have gender but not service, continue to service
+        else if (!session.service) {
+          return { type: 'PROVIDE_GENDER', gender: session.gender || PetGender.MALE };
+        }
+        // If we have service but not date, continue to date
+        else if (!session.date) {
+          return { type: 'PROVIDE_SERVICE', service: session.service || '' };
+        }
+        // If we have date but not time, continue to time
+        else if (!session.time) {
+          return { type: 'PROVIDE_DATE', date: session.date || '' };
+        }
+        // If we have all information, confirm
+        else {
+          return { type: 'CONFIRM_BOOKING' };
+        }
+      }
+    }
+    
     if (intent.intent === 'start_booking' || this.isConfirmationPositive(lowerText)) {
       return { type: 'START_BOOKING' };
     }
@@ -443,15 +516,30 @@ export class BookingService {
       return { type: 'PROVIDE_TIME', time: timeInfo.time };
     }
     
+    // Also check if this is a slot selection
+    if (userText.startsWith('slot_')) {
+      const timeInfo = this.extractTime(userText);
+      if (timeInfo?.time) {
+        return { type: 'PROVIDE_TIME', time: timeInfo.time };
+      }
+    }
+    
     return null;
   }
 
   private handleConfirmationEvents(userText: string, lowerText: string): BookingEvent | null {
-    if (this.isConfirmationPositive(lowerText)) {
+    // Check for explicit confirmation button IDs or text
+    if (userText.includes('confirm_yes') || 
+        userText.includes('✅ Yes, Confirm Booking') || 
+        (userText.includes('✅') && userText.toLowerCase().includes('confirm')) ||
+        this.isConfirmationPositive(lowerText)) {
       return { type: 'CONFIRM_BOOKING' };
     }
     
-    if (this.isConfirmationNegative(lowerText)) {
+    if (userText.includes('confirm_no') || 
+        userText.includes('❌ No, Make Changes') || 
+        (userText.includes('❌') && userText.toLowerCase().includes('no')) ||
+        this.isConfirmationNegative(lowerText)) {
       return { type: 'RESET_BOOKING' };
     }
     
@@ -494,6 +582,19 @@ export class BookingService {
   }
 
   private handleButtonReplyEvent(userText: string, currentState: string): BookingEvent | null {
+    // Handle confirmation buttons first
+    if (userText.includes('confirm_yes') || 
+        userText.includes('✅ Yes, Confirm Booking') || 
+        (userText.includes('✅') && userText.toLowerCase().includes('confirm'))) {
+      return { type: 'CONFIRM_BOOKING' };
+    }
+    
+    if (userText.includes('confirm_no') || 
+        userText.includes('❌ No, Make Changes') || 
+        (userText.includes('❌') && userText.toLowerCase().includes('no'))) {
+      return { type: 'RESET_BOOKING' };
+    }
+    
     if (userText.includes('start_yes') || userText.includes('✅')) {
       return { type: 'START_BOOKING' };
     }
@@ -518,12 +619,20 @@ export class BookingService {
       return { type: 'PROVIDE_GENDER', gender: PetGender.FEMALE };
     }
     
-    if (userText.includes('confirm_yes')) {
-      return { type: 'CONFIRM_BOOKING' };
+    // Handle date selection
+    if (userText.startsWith('date_')) {
+      const dateInfo = this.extractDate(userText);
+      if (dateInfo?.date) {
+        return { type: 'PROVIDE_DATE', date: dateInfo.date };
+      }
     }
     
-    if (userText.includes('confirm_no')) {
-      return { type: 'RESET_BOOKING' };
+    // Handle slot selection
+    if (userText.startsWith('slot_')) {
+      const timeInfo = this.extractTime(userText);
+      if (timeInfo?.time) {
+        return { type: 'PROVIDE_TIME', time: timeInfo.time };
+      }
     }
     
     return null;
@@ -552,6 +661,26 @@ export class BookingService {
         break;
       case 'PROVIDE_TIME':
         session.time = event.time;
+        // Also save the slot information if this came from a slot selection
+        if (userText.startsWith('slot_')) {
+          session.slot = userText.split('|')[0]; // Save the slot ID part
+          
+          // Extract consultant information from the slot
+          const slotParts = userText.split('|')[0].split('_');
+          if (slotParts.length >= 4) {
+            session.consultantId = slotParts[3];
+          }
+          
+          // Extract consultant name from the title part
+          const titlePart = userText.split('|')[1];
+          if (titlePart) {
+            // Extract "with Consultant Name" from the title
+            const consultantMatch = titlePart.match(/with\s+(.+)$/i);
+            if (consultantMatch) {
+              session.consultant = consultantMatch[1].trim();
+            }
+          }
+        }
         break;
       case 'CONFIRM_BOOKING':
         session.bookingComplete = true;
@@ -563,6 +692,9 @@ export class BookingService {
         session.service = null;
         session.date = null;
         session.time = null;
+        session.slot = null;
+        session.consultantId = null;
+        session.consultant = null;
         session.bookingComplete = false;
         break;
       case 'CANCEL_BOOKING':
@@ -713,15 +845,11 @@ export class BookingService {
 
   private buildServiceStepDecision(session: BookingSession): AiDecision {
     const services = [
-      'Wellness Checkup',
-      'Vaccinations', 
-      'Diagnostics',
-      'Surgery',
-      'Dental Care',
+      'Check-up',
+      'Vaccination', 
       'Grooming',
-      'Boarding',
-      'Home Visits',
-      'Pick-up/Drop-off',
+      'Dental',
+      'Surgery',
     ];
 
     const interactiveList = {
@@ -767,12 +895,13 @@ export class BookingService {
       };
     }
 
-    const interactiveList = this.createInteractiveSlotsList(availableSlots, session.petName || undefined);
+    // Show dates with consultant names instead of full slots
+    const interactiveList = this.createDatesWithConsultantsList(availableSlots, session.petName || undefined);
     if (!interactiveList) {
       return {
-        answer: 'Unable to fetch available slots. Please call +971 4 388 7688 to schedule.',
+        answer: 'Unable to fetch available dates. Please call +971 4 388 7688 to schedule.',
         confidence: 0.7,
-        reason: 'slot_fetch_error',
+        reason: 'date_fetch_error',
         mode: 'booking',
         bookingDetails: this.mapSessionToBookingDetails(session),
         interactiveList: null,
@@ -801,8 +930,12 @@ export class BookingService {
       };
     }
 
-    const slot = await this.slotService.fetchSlotsForDate(new Date(session.date));
-    if (!slot || !slot.consultantSlots.some((cs) => cs.times.length > 0)) {
+    const slots = await this.slotService.getNextDaysSlots(5);
+    const availableSlots = slots.filter((slot) => slot.consultantSlots.some((cs) => cs.times.length > 0));
+    
+    // Show time slots for the selected date
+    const interactiveList = this.createTimeSlotsList(availableSlots, session.date, session.petName || undefined);
+    if (!interactiveList) {
       return {
         answer: `No slots available on ${session.date}. Would you like to choose another date?`,
         confidence: 0.9,
@@ -810,18 +943,6 @@ export class BookingService {
         mode: 'booking',
         bookingDetails: this.mapSessionToBookingDetails({ ...session, date: undefined }),
         interactiveList: await this.getFallbackDateList(session),
-      };
-    }
-
-    const interactiveList = this.createInteractiveSlotsList([slot], session.petName || undefined);
-    if (!interactiveList) {
-      return {
-        answer: 'Unable to fetch time slots. Please call +971 4 388 7688 to schedule.',
-        confidence: 0.7,
-        reason: 'time_slot_error',
-        mode: 'booking',
-        bookingDetails: this.mapSessionToBookingDetails(session),
-        interactiveList: null,
       };
     }
 
@@ -937,7 +1058,7 @@ Emergency: +971 50 853 6277 | Clinic: +971 4 388 7688`,
       data: {
         contactId,
         conversationId: conversationId || null, // Fix the type incompatibility
-        step: 'start',
+        step: 'petName', // Changed from 'start' to 'petName' to match BookingStep enum
         askedQuestions: [],
         expiresAt: DateUtil.addHours(new Date(), this.SESSION_EXPIRY_HOURS),
         bookingComplete: false,
@@ -953,12 +1074,15 @@ Emergency: +971 50 853 6277 | Clinic: +971 4 388 7688`,
       data: {
         step: session.step,
         petName: session.petName,
-        species: session.species,
-        gender: session.gender,
+        species: session.species ? session.species.toString().toUpperCase() as any : null,
+        gender: session.gender ? session.gender.toString().toUpperCase() as any : null,
         service: session.service,
         date: session.date,
         time: session.time,
         bookingComplete: session.bookingComplete,
+        slot: session.slot,
+        appointmentId: session.appointmentId,
+        status: session.status,
         // Remove stateContext as it's not in the Prisma schema
         updatedAt: new Date(),
       },
@@ -985,6 +1109,9 @@ Emergency: +971 50 853 6277 | Clinic: +971 4 388 7688`,
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
       expiresAt: session.expiresAt,
+      slot: session.slot,
+      appointmentId: session.appointmentId,
+      status: session.status,
     };
   }
 
@@ -1053,27 +1180,48 @@ Emergency: +971 50 853 6277 | Clinic: +971 4 388 7688`,
 
   private extractService(userText: string): string | null {
     const services = [
-      'wellness', 'vaccinations', 'diagnostics', 'surgery', 'dental',
-      'grooming', 'boarding', 'home visits', 'pick-up/drop-off'
+      'check-up', 'vaccination', 'grooming', 'dental', 'surgery'
     ];
     const lowerText = userText.toLowerCase();
     return services.find(service => lowerText.includes(service)) || null;
   }
 
   private extractDate(userText: string): { date?: string } | null {
-    const dateMatch = userText.match(/\b(202[0-9]-\d{2}-\d{2}|tomorrow)\b/i);
+    // First check if this is a date selection from interactive list (format: "date_YYYY-MM-DD")
+    const dateMatch = userText.match(/^date_(\d{4}-\d{2}-\d{2})/);
     if (dateMatch) {
-      if (dateMatch[0].toLowerCase() === 'tomorrow') {
+      return { date: dateMatch[1] };
+    }
+    
+    // Then check for regular date formats
+    const dateRegexMatch = userText.match(/\b(202[0-9]-\d{2}-\d{2}|tomorrow)\b/i);
+    if (dateRegexMatch) {
+      if (dateRegexMatch[0].toLowerCase() === 'tomorrow') {
         const tomorrow = new Date();
         tomorrow.setDate(tomorrow.getDate() + 1);
         return { date: DateUtil.formatDate(tomorrow) };
       }
-      return { date: dateMatch[0] };
+      return { date: dateRegexMatch[0] };
     }
     return null;
   }
 
   private extractTime(userText: string): { time?: string } | null {
+    // First check if this is a slot selection from interactive list (format: "slot_YYYY-MM-DD_HH:MM:SS_consultantId|Title")
+    const slotMatch = userText.match(/^slot_\d{4}-\d{2}-\d{2}_(\d{2}:\d{2}:\d{2})_/);
+    if (slotMatch) {
+      // Extract hours and minutes only (HH:MM)
+      const [hours, minutes] = slotMatch[1].split(':');
+      return { time: `${hours}:${minutes}` };
+    }
+    
+    // Also check for slot selection with HH:MM format (format: "slot_YYYY-MM-DD_HH:MM_consultantId|Title")
+    const slotMatch2 = userText.match(/^slot_\d{4}-\d{2}-\d{2}_(\d{2}:\d{2})_/);
+    if (slotMatch2) {
+      return { time: slotMatch2[1] };
+    }
+    
+    // Then check for regular time formats
     const timeMatch = userText.match(/\b(\d{1,2}:\d{2}\s*(?:am|pm)?)\b/i);
     if (timeMatch) {
       return { time: this.normalizeTime(timeMatch[0]) };
@@ -1126,11 +1274,46 @@ Emergency: +971 50 853 6277 | Clinic: +971 4 388 7688`,
 
   private formatTimeForUserDisplay(timeStr: string): string {
     try {
-      const [hours, minutes] = timeStr.split(':').map(Number);
-      const ampm = hours >= 12 ? 'PM' : 'AM';
-      const displayHours = hours % 12 || 12;
-      return `${displayHours}:${minutes.toString().padStart(2, '0')} ${ampm}`;
-    } catch {
+      // Handle case where timeStr might already be in HH:MM format
+      if (timeStr.includes(':') && !timeStr.includes('AM') && !timeStr.includes('PM')) {
+        const parts = timeStr.split(':');
+        if (parts.length >= 2) {
+          const hours = parseInt(parts[0], 10);
+          const minutes = parseInt(parts[1], 10);
+          
+          if (!isNaN(hours) && !isNaN(minutes)) {
+            const ampm = hours >= 12 ? 'PM' : 'AM';
+            const displayHours = hours % 12 || 12;
+            return `${displayHours}:${minutes.toString().padStart(2, '0')} ${ampm}`;
+          }
+        }
+      }
+      
+      // Handle case where timeStr might be in HH:MM:SS format
+      if (timeStr.split(':').length === 3) {
+        const parts = timeStr.split(':');
+        const hours = parseInt(parts[0], 10);
+        const minutes = parseInt(parts[1], 10);
+        
+        if (!isNaN(hours) && !isNaN(minutes)) {
+          const ampm = hours >= 12 ? 'PM' : 'AM';
+          const displayHours = hours % 12 || 12;
+          return `${displayHours}:${minutes.toString().padStart(2, '0')} ${ampm}`;
+        }
+      }
+      
+      // Handle case where timeStr might already be in 12-hour format
+      if (timeStr.includes('AM') || timeStr.includes('PM')) {
+        return timeStr;
+      }
+      
+      // Fallback
+      return timeStr;
+    } catch (error) {
+      this.logger.warn('Error formatting time for display', {
+        timeStr,
+        error: error.message
+      });
       return timeStr;
     }
   }
@@ -1178,6 +1361,117 @@ Emergency: +971 50 853 6277 | Clinic: +971 4 388 7688`,
       .filter((section): section is { title: string; rows: { id: string; title: string; description: string }[] } => section !== null);
 
     if (sections.length === 0) return null;
+
+    return { headerText, bodyText, footerText, buttonText, sections, interactiveType };
+  }
+
+  /** Create a list of dates with consultant names only */
+  private createDatesWithConsultantsList(
+    slots: SlotAvailability[],
+    petName?: string | null
+  ): AiDecision['interactiveList'] | null {
+    if (!slots || slots.length === 0) return null;
+
+    const pet = petName ? ` for ${petName}` : '';
+    const headerText = `Available Dates${pet}`;
+    const bodyText = `Please select a date to see available time slots${pet}:`;
+    const footerText = 'Tap to select a date';
+    const buttonText = 'Choose Date';
+    const interactiveType = 'list' as const;
+
+    // Create sections with unique dates and their consultants
+    const dateSections = new Map<string, { 
+      title: string; 
+      rows: Array<{ id: string; title: string; description: string }> 
+    }>();
+
+    slots.forEach((slot) => {
+      const d = new Date(slot.date);
+      const dayName = d.toLocaleDateString('en-US', { weekday: 'long' });
+      const formattedDate = d.toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      });
+
+      const sectionKey = `${dayName}, ${formattedDate}`;
+      
+      if (!dateSections.has(sectionKey)) {
+        dateSections.set(sectionKey, {
+          title: sectionKey,
+          rows: []
+        });
+      }
+
+      const section = dateSections.get(sectionKey)!;
+      
+      // Add unique consultants for this date
+      slot.consultantSlots
+        .filter((cs) => cs.times.length > 0)
+        .forEach((cs) => {
+          const rowId = `date_${slot.date}`;
+          const existingRow = section.rows.find(row => row.id === rowId);
+          
+          if (!existingRow) {
+            section.rows.push({
+              id: rowId,
+              title: formattedDate,
+              description: `Consultants: ${slot.consultantSlots.map(c => c.consultant).join(', ')}`
+            });
+          }
+        });
+    });
+
+    const sections = Array.from(dateSections.values()).filter(section => section.rows.length > 0);
+
+    if (sections.length === 0) return null;
+
+    return { headerText, bodyText, footerText, buttonText, sections, interactiveType };
+  }
+
+  /** Create a list of time slots for a specific date */
+  private createTimeSlotsList(
+    slots: SlotAvailability[],
+    selectedDate: string,
+    petName?: string | null
+  ): AiDecision['interactiveList'] | null {
+    if (!slots || slots.length === 0) return null;
+
+    // Find slots for the selected date
+    const dateSlot = slots.find(slot => slot.date === selectedDate);
+    if (!dateSlot) return null;
+
+    const pet = petName ? ` for ${petName}` : '';
+    const d = new Date(selectedDate);
+    const formattedDate = d.toLocaleDateString('en-US', {
+      weekday: 'long',
+      month: 'long',
+      day: 'numeric',
+      year: 'numeric',
+    });
+
+    const headerText = `Available Slots on ${formattedDate}${pet}`;
+    const bodyText = `Please select a time slot${pet}:`;
+    const footerText = 'Tap to select a time';
+    const buttonText = 'Choose Time';
+    const interactiveType = 'list' as const;
+
+    const rows = dateSlot.consultantSlots
+      .filter((cs) => cs.times.length > 0)
+      .flatMap((cs) =>
+        cs.times.map((time) => ({
+          id: `slot_${selectedDate}_${time}_${cs.consultantId}`,
+          title: `${this.formatTimeForUserDisplay(time)}`,
+          description: `with ${cs.consultant}`,
+        }))
+      );
+
+    if (rows.length === 0) return null;
+
+    const sections = [{
+      title: formattedDate,
+      rows
+    }];
 
     return { headerText, bodyText, footerText, buttonText, sections, interactiveType };
   }
